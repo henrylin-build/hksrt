@@ -1,0 +1,242 @@
+/* HKSRT · Canonical 8-Mode Cue Text Resolver & Shared Style Metadata Helpers */
+
+import { STYLE_NAMES, escapeHtml, state } from "./state.js";
+
+/**
+ * Find the active cue at `timeSec`. Prefers half-open `[start, end)` so adjacent
+ * cues sharing an exact boundary (e.g. cue3.end === cue4.start) highlight the
+ * newly starting cue instead of staying stuck on the previous cue.
+ */
+export function findActiveCueAt(cues, timeSec) {
+  if (!Array.isArray(cues) || !cues.length) return null;
+  let fallback = null;
+  for (const c of cues) {
+    if (timeSec >= c.start && timeSec < c.end) return c;
+    if (timeSec >= c.start && timeSec <= c.end) fallback = c;
+  }
+  return fallback;
+}
+
+export function tokenizeDisplayWords(text) {
+  const tokens = [];
+  let i = 0;
+  const n = (text || "").length;
+  while (i < n) {
+    const ch = text[i];
+    if (/\s/.test(ch)) {
+      let j = i;
+      while (j < n && /\s/.test(text[j])) j++;
+      tokens.push({ text: text.slice(i, j), isWord: false });
+      i = j;
+    } else if (/^[A-Za-z0-9$€£¥@#]$/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /^[A-Za-z0-9'\-_.,%$€£¥]$/.test(text[j])) j++;
+      while (j < n && /^[!?;:"']$/.test(text[j])) j++;
+      tokens.push({ text: text.slice(i, j), isWord: true });
+      i = j;
+    } else {
+      let j = i + 1;
+      while (j < n && /^[，,。.！？?!、；;:：…」』”’)\]]$/.test(text[j])) j++;
+      const seg = text.slice(i, j);
+      const isPunctOnly = /^[，,。.！？?!、；;:：…—\-()[\]「」『』"'“”‘’]+$/.test(seg);
+      tokens.push({ text: seg, isWord: !isPunctOnly });
+      i = j;
+    }
+  }
+  return tokens;
+}
+
+function computeEmphasisMask(text, highlights) {
+  const n = text.length;
+  const mask = new Array(n).fill(false);
+  if (!text || !highlights?.length) return mask;
+  const low = text.toLowerCase();
+  for (const raw of highlights) {
+    const t = String(raw || "").trim();
+    if (!t) continue;
+    const tLow = t.toLowerCase();
+    let start = 0;
+    while (true) {
+      const idx = low.indexOf(tLow, start);
+      if (idx < 0) break;
+      const startAscii = /^[a-z0-9]$/.test(tLow[0]);
+      const endAscii = /^[a-z0-9]$/.test(tLow[tLow.length - 1]);
+      if (startAscii && idx > 0 && /^[a-z0-9]$/.test(low[idx - 1])) {
+        start = idx + 1;
+        continue;
+      }
+      const end = idx + tLow.length;
+      if (endAscii && end < n && /^[a-z0-9]$/.test(low[end])) {
+        start = idx + 1;
+        continue;
+      }
+      for (let k = idx; k < Math.min(n, end); k++) mask[k] = true;
+      start = end;
+    }
+  }
+  return mask;
+}
+
+export function computeActiveWordIndex(cue, primaryText, curTime) {
+  const wordTokens = tokenizeDisplayWords(primaryText.replace(/\n/g, " ")).filter((t) => t.isWord);
+  const numWords = wordTokens.length;
+  if (numWords <= 1) return 0;
+
+  const words = cue?.words || [];
+  if (words.length === numWords) {
+    for (let i = 0; i < numWords; i++) {
+      const nextS = i + 1 < numWords ? Number(words[i + 1].start) : Number(cue.end);
+      if (curTime < nextS || i === numWords - 1) return i;
+    }
+  }
+
+  const dur = Math.max(0.08, (cue.end || 0) - (cue.start || 0));
+  const weights = wordTokens.map((t) => {
+    let w = 0;
+    for (const ch of t.text) w += ch.charCodeAt(0) >= 128 ? 1.6 : 0.7;
+    return Math.max(1.2, w);
+  });
+  const totalW = weights.reduce((a, b) => a + b, 0) || numWords;
+  const elapsed = Math.max(0, Math.min(dur, curTime - (cue.start || 0)));
+  let acc = 0;
+  for (let i = 0; i < numWords; i++) {
+    acc += dur * (weights[i] / totalW);
+    if (elapsed <= acc || i === numWords - 1) return i;
+  }
+  return numWords - 1;
+}
+
+function sanitizeHexColor(val, fallback) {
+  const s = String(val || "").trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s : fallback;
+}
+
+export function renderStyledPrimaryHtml(primaryText, highlights, activeWordIdx, opts) {
+  const tokens = tokenizeDisplayWords(primaryText);
+  const mask = opts.emphasis_enabled && highlights?.length ? computeEmphasisMask(primaryText, highlights) : null;
+  const kMode = opts.karaoke_mode && opts.karaoke_mode !== "off" && activeWordIdx !== null ? opts.karaoke_mode : "off";
+  const kColor = sanitizeHexColor(opts.karaoke_color, "#FDE047");
+  const kTextColor = sanitizeHexColor(opts.karaoke_text_color, "#111827");
+  const emphColor = sanitizeHexColor(opts.emphasis_color, "#FACC15");
+
+  let html = "";
+  let pos = 0;
+  let wIdx = 0;
+  for (const tok of tokens) {
+    const isWord = tok.isWord;
+    const myIdx = isWord ? wIdx++ : -1;
+    let isEmph = false;
+    if (mask) {
+      for (let k = pos; k < pos + tok.text.length; k++) {
+        if (mask[k]) {
+          isEmph = true;
+          break;
+        }
+      }
+    }
+    pos += tok.text.length;
+    const safe = escapeHtml(tok.text);
+
+    if (kMode === "pill" && isWord && myIdx === activeWordIdx) {
+      html += `<span class="ov-karaoke-pill" style="background:${kColor};color:${kTextColor};">${safe}</span>`;
+    } else if (kMode === "word" && isWord && myIdx === activeWordIdx) {
+      html += `<span style="color:${kColor};">${safe}</span>`;
+    } else if (kMode === "fill" && isWord && myIdx <= activeWordIdx) {
+      html += `<span style="color:${kColor};">${safe}</span>`;
+    } else if (isEmph) {
+      html += `<span style="color:${emphColor};">${safe}</span>`;
+    } else {
+      html += safe;
+    }
+  }
+  return html;
+}
+
+/**
+ * Resolve `{ primary, secondary }` display lines for a cue under any of the 8 StyleModes.
+ * Mirrors `backend/models.py:resolve_cue_lines()` 1-to-1 for WYSIWYG parity across
+ * live preview, waveform snippets, highlight picker, export, and FFmpeg hardsub burn-in.
+ */
+export function resolveCueLines(cue, style, sourceLanguage = "yue") {
+  if (!cue) return { primary: "", secondary: "" };
+  const spoken = (cue.spoken_text || "").trim();
+  const written = (cue.written_text || "").trim();
+  const english = (cue.english_text || "").trim();
+  const translated = (cue.translated_text || "").trim();
+  const primarySource = sourceLanguage === "en"
+    ? (english || spoken || written)
+    : (spoken || written || english);
+
+  if (style === "spoken") {
+    return { primary: spoken || written || english || translated, secondary: "" };
+  }
+  if (style === "written") {
+    return { primary: written || spoken || english || translated, secondary: "" };
+  }
+  if (style === "english") {
+    return { primary: english || spoken || written || translated, secondary: "" };
+  }
+  if (style === "translated") {
+    return { primary: translated || primarySource, secondary: "" };
+  }
+  if (style === "source_translated") {
+    const primary = primarySource || translated;
+    const secondary = translated && translated !== primary ? translated : "";
+    return { primary, secondary };
+  }
+  if (style === "spoken_en") {
+    const primary = spoken || written || english;
+    const secondary = english && english !== primary ? english : "";
+    return { primary, secondary };
+  }
+  if (style === "written_en") {
+    const primary = written || spoken || english;
+    const secondary = english && english !== primary ? english : "";
+    return { primary, secondary };
+  }
+  // bilingual (口語 top, 書面語 bottom — avoid duplicate if identical)
+  const primary = spoken || written || english || translated;
+  const secondary = written && written !== primary ? written : "";
+  return { primary, secondary };
+}
+
+/**
+ * Look up canonical style display label (`name` or `short`) from backend `/api/health` style_meta,
+ * falling back cleanly to built-in `STYLE_NAMES`.
+ */
+export function getStyleLabel(style, kind = "name") {
+  const meta = state.styleMeta?.[style];
+  if (meta?.[kind]) return meta[kind];
+  if (kind === "short") {
+    return STYLE_NAMES[style]?.split("（")[0] || style || "";
+  }
+  return STYLE_NAMES[style] || STYLE_NAMES.spoken;
+}
+
+/**
+ * Build a crisp 8-direction CSS text-shadow outer outline (strictly behind the solid glyph fill)
+ * plus optional drop shadow. Avoids `-webkit-text-stroke` painting over CJK glyph interiors.
+ */
+export function buildTextOutlineShadow(strokePx, strokeColor = "#000000", shadowCss = "none") {
+  const layers = [];
+  if (strokePx > 0) {
+    const r = Math.min(2.6, Math.max(0.6, strokePx));
+    const rv = r.toFixed(2);
+    const d = (r * 0.707).toFixed(2);
+    const col = strokeColor || "#000000";
+    layers.push(
+      `0 -${rv}px 0 ${col}`,
+      `${d}px -${d}px 0 ${col}`,
+      `${rv}px 0 0 ${col}`,
+      `${d}px ${d}px 0 ${col}`,
+      `0 ${rv}px 0 ${col}`,
+      `-${d}px ${d}px 0 ${col}`,
+      `-${rv}px 0 0 ${col}`,
+      `-${d}px -${d}px 0 ${col}`
+    );
+  }
+  if (shadowCss && shadowCss !== "none") {
+    layers.push(shadowCss);
+  }
+  return layers.length ? layers.join(", ") : "none";
+}

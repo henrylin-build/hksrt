@@ -1,0 +1,781 @@
+"""Pillow RGBA subtitle & extra text overlay renderer (PingFang HK, emphasis, karaoke, drop shadow)."""
+
+from __future__ import annotations
+
+import io
+import os
+from collections.abc import Sequence
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from .config import (
+    discover_hk_fonts,
+    get_default_cjk_font_path,
+    get_default_english_font_path,
+)
+from .models import BurnInOptions, StyleMode, TextOverlay, WordTiming
+
+
+def _hex_to_rgba(color: str, alpha: float = 1.0) -> tuple[int, int, int, int]:
+    c = color.strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        return (255, 255, 255, int(round(alpha * 255)))
+    r = int(c[0:2], 16)
+    g = int(c[2:4], 16)
+    b = int(c[4:6], 16)
+    return (r, g, b, max(0, min(255, int(round(alpha * 255)))))
+
+
+def _has_cjk_chars(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0xF900 <= code <= 0xFAFF or 0x3000 <= code <= 0x303F:
+            return True
+    return False
+
+
+def _classify_text_script(text: str) -> str:
+    """Classify the dominant/special script of text for font fallback & cache keying."""
+    has_hangul = False
+    has_kana = False
+    has_thai_or_other = False
+    has_cjk = False
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7AF or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F:
+            has_hangul = True
+        elif 0x3040 <= code <= 0x30FF:
+            has_kana = True
+        elif 0x0E00 <= code <= 0x0E7F or 0x0600 <= code <= 0x06FF:
+            has_thai_or_other = True
+        elif 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0xF900 <= code <= 0xFAFF or 0x3000 <= code <= 0x303F:
+            has_cjk = True
+    if has_hangul:
+        return "ko"
+    if has_kana:
+        return "ja"
+    if has_thai_or_other:
+        return "th"
+    if has_cjk:
+        return "cjk"
+    return "latin"
+
+
+def _special_script_font_for_key(script_key: str) -> Optional[str]:
+    """Return a macOS system font covering Hangul, Japanese Kana, or Thai/extended scripts."""
+    if script_key == "ko" and os.path.isfile("/System/Library/Fonts/AppleSDGothicNeo.ttc"):
+        return "/System/Library/Fonts/AppleSDGothicNeo.ttc"
+    if script_key == "ja" and os.path.isfile("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"):
+        return "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"
+    if script_key == "th" and os.path.isfile("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"):
+        return "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+    return None
+
+
+def _detect_special_script_font(text: str) -> Optional[str]:
+    """Return a macOS system font covering Hangul, Japanese Kana, or Thai/extended scripts if present."""
+    return _special_script_font_for_key(_classify_text_script(text))
+
+
+@lru_cache(maxsize=16)
+def _find_pingfang_hk_index(base_path: str) -> int:
+    """Probe PingFang.ttc once per process to find the preferred PingFang HK face index."""
+    best_idx = 0
+    preferred_styles = ("Medium", "Semibold", "Regular")
+    found_hk: dict[str, int] = {}
+    for idx in range(0, 24):
+        try:
+            f = ImageFont.truetype(base_path, size=24, index=idx)
+            family, style = f.getname()
+            if "HK" in family:
+                found_hk[style] = idx
+        except Exception:
+            break
+    for st in preferred_styles:
+        if st in found_hk:
+            best_idx = found_hk[st]
+            break
+    else:
+        if found_hk:
+            best_idx = next(iter(found_hk.values()))
+    return best_idx
+
+
+def _parse_font_spec(font_spec: str) -> tuple[str, Optional[int], Optional[str]]:
+    """Parse font_path supporting plain path, 'path#index' (TTC face), or 'path@Variation' (variable font)."""
+    if "@" in font_spec and not os.path.isfile(font_spec):
+        base, var = font_spec.rsplit("@", 1)
+        if os.path.isfile(base):
+            return base, None, var
+    if "#" in font_spec and not os.path.isfile(font_spec):
+        base, idx_str = font_spec.rsplit("#", 1)
+        if os.path.isfile(base) and idx_str.isdigit():
+            return base, int(idx_str), None
+    return font_spec, None, None
+
+
+def _is_latin_only_font(font_spec: Optional[str]) -> bool:
+    if not font_spec:
+        return False
+    base, _, _ = _parse_font_spec(font_spec)
+    low = Path(base).name.lower()
+    return any(k in low for k in ("sfns", "helveticaneue", "avenir", "inter", "sf-pro", "sfpro", "arial"))
+
+
+@lru_cache(maxsize=128)
+def _load_hk_font_cached(
+    font_path: Optional[str],
+    font_size: int,
+    prefer_english: bool,
+    script_key: str,
+) -> ImageFont.FreeTypeFont:
+    needs_cjk = script_key in ("cjk", "ja", "ko")
+    special_font = _special_script_font_for_key(script_key)
+    target_spec = font_path
+
+    if special_font:
+        target_spec = special_font
+    elif needs_cjk and _is_latin_only_font(target_spec):
+        target_spec = get_default_cjk_font_path()
+    elif not target_spec:
+        target_spec = (
+            get_default_english_font_path()
+            if (prefer_english and not needs_cjk)
+            else get_default_cjk_font_path()
+        )
+
+    if not target_spec:
+        fonts = discover_hk_fonts()
+        if fonts:
+            target_spec = fonts[0]["path"]
+
+    if not target_spec:
+        return ImageFont.load_default()
+
+    base_path, explicit_idx, variation_name = _parse_font_spec(target_spec)
+    if not os.path.isfile(base_path):
+        fallback = get_default_cjk_font_path()
+        if not fallback:
+            return ImageFont.load_default()
+        base_path, explicit_idx, variation_name = _parse_font_spec(fallback)
+
+    try:
+        if explicit_idx is not None:
+            return ImageFont.truetype(base_path, size=font_size, index=explicit_idx)
+
+        # If it's PingFang.ttc, reuse cached PingFang HK face index
+        if base_path.endswith(".ttc") and "PingFang" in Path(base_path).name:
+            return ImageFont.truetype(base_path, size=font_size, index=_find_pingfang_hk_index(base_path))
+
+        font = ImageFont.truetype(base_path, size=font_size, index=0)
+        if variation_name:
+            try:
+                font.set_variation_by_name(variation_name)
+            except Exception:
+                pass
+        return font
+    except OSError:
+        fallback = get_default_cjk_font_path()
+        if fallback and fallback != target_spec:
+            fb_base, fb_idx, _ = _parse_font_spec(fallback)
+            try:
+                idx = fb_idx if fb_idx is not None else (
+                    _find_pingfang_hk_index(fb_base)
+                    if fb_base.endswith(".ttc") and "PingFang" in Path(fb_base).name
+                    else 0
+                )
+                return ImageFont.truetype(fb_base, size=font_size, index=idx)
+            except OSError:
+                pass
+        return ImageFont.load_default()
+
+
+def _load_hk_font(
+    font_path: Optional[str],
+    font_size: int,
+    *,
+    prefer_english: bool = False,
+    text: str = "",
+) -> ImageFont.FreeTypeFont:
+    """Load a cached FreeType font, supporting PingFang HK TTC, '#index' TTC faces, and '@Variation' variable fonts.
+
+    Automatically falls back to PingFang HK if CJK characters are present and a Latin-only font was requested.
+    """
+    script_key = _classify_text_script(text)
+    return _load_hk_font_cached(font_path, font_size, prefer_english, script_key)
+
+
+_load_hk_font.cache_info = _load_hk_font_cached.cache_info  # type: ignore[attr-defined]
+_load_hk_font.cache_clear = _load_hk_font_cached.cache_clear  # type: ignore[attr-defined]
+
+
+def _wrap_subtitle_line(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+    draw: ImageDraw.ImageDraw,
+    stroke_width: int,
+) -> list[str]:
+    """Wrap CJK/English mixed subtitle line cleanly within max_width pixels."""
+    if not text:
+        return []
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        bbox = draw.textbbox((0, 0), raw_line, font=font, stroke_width=stroke_width)
+        if (bbox[2] - bbox[0]) <= max_width:
+            lines.append(raw_line)
+            continue
+
+        current = ""
+        i = 0
+        n = len(raw_line)
+        while i < n:
+            # Keep ASCII words + attached trailing punctuation intact when wrapping English text
+            if raw_line[i].isascii() and raw_line[i].isalnum():
+                j = i
+                while j < n and raw_line[j].isascii() and (raw_line[j].isalnum() or raw_line[j] in "'-_"):
+                    j += 1
+                while j < n and raw_line[j] in ".,!?;:\"'":
+                    j += 1
+                token = raw_line[i:j]
+                i = j
+            else:
+                token = raw_line[i]
+                i += 1
+
+            trial = (current + token).strip()
+            tb = draw.textbbox((0, 0), trial, font=font, stroke_width=stroke_width)
+            if current and (tb[2] - tb[0]) > max_width:
+                lines.append(current.strip())
+                current = token.lstrip()
+            else:
+                current += token
+        if current.strip():
+            lines.append(current.strip())
+    return lines
+
+
+def _tokenize_line_words(line: str) -> list[tuple[str, bool]]:
+    """Split a display line into `(token, is_word)` pairs for karaoke and per-word styling.
+
+    - ASCII words (including numbers, contractions, %) stay intact as single word units.
+    - CJK characters become individual word units (attaching trailing punctuation).
+    - Whitespace is preserved as `(spaces, False)`.
+    """
+    tokens: list[tuple[str, bool]] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch.isspace():
+            j = i
+            while j < n and line[j].isspace():
+                j += 1
+            tokens.append((line[i:j], False))
+            i = j
+        elif ch.isascii() and (ch.isalnum() or ch in "$€£¥@#"):
+            j = i + 1
+            while j < n and line[j].isascii() and (line[j].isalnum() or line[j] in "'-_.,%$€£¥"):
+                j += 1
+            # Don't swallow trailing sentence punctuation into the word if followed by space?
+            # Keeping trailing punctuation with the word prevents lonely punct tokens in pill mode.
+            while j < n and line[j] in "!?;:\"'":
+                j += 1
+            tokens.append((line[i:j], True))
+            i = j
+        else:
+            j = i + 1
+            while j < n and line[j] in "，,。.！？?!、；;:：…」』”’)]":
+                j += 1
+            is_punct_only = all(c in "，,。.！？?!、；;:：…—-()[]「」『』\"'“”‘’" for c in line[i:j])
+            tokens.append((line[i:j], not is_punct_only))
+            i = j
+    return tokens
+
+
+def _compute_emphasis_mask(text: str, highlights: Optional[Sequence[str]]) -> list[bool]:
+    """Return a per-character boolean mask marking all spans matching any highlight phrase."""
+    n = len(text)
+    mask = [False] * n
+    if not text or not highlights:
+        return mask
+    low = text.lower()
+    for term in highlights:
+        t = (term or "").strip()
+        if not t:
+            continue
+        t_low = t.lower()
+        t_len = len(t_low)
+        start = 0
+        while True:
+            idx = low.find(t_low, start)
+            if idx < 0:
+                break
+            # For ASCII words, avoid partial matches inside longer ASCII words (e.g. 'in' inside 'China')
+            if t_low[0].isascii() and t_low[0].isalnum() and idx > 0 and low[idx - 1].isascii() and low[idx - 1].isalnum():
+                start = idx + 1
+                continue
+            end = idx + t_len
+            if t_low[-1].isascii() and t_low[-1].isalnum() and end < n and low[end].isascii() and low[end].isalnum():
+                start = idx + 1
+                continue
+            for k in range(idx, min(n, end)):
+                mask[k] = True
+            start = end
+    return mask
+
+
+def compute_cue_word_intervals(
+    text: str,
+    start: float,
+    end: float,
+    words: Optional[Sequence[WordTiming]] = None,
+) -> list[tuple[float, float, int]]:
+    """Compute `(t_start, t_end, word_index)` intervals for karaoke rendering across `text`.
+
+    Uses ASR `words` timestamps when aligned to the display word count, otherwise smoothly
+    interpolates durations proportional to word visual length so karaoke works on every cue.
+    """
+    dur = max(0.08, end - start)
+    word_tokens = [tok for tok, is_w in _tokenize_line_words(text.replace("\n", " ")) if is_w]
+    num_words = len(word_tokens)
+    if num_words <= 1:
+        return [(start, end, 0)]
+
+    # Use raw ASR word timings when count matches display word tokens, strictly monotonic within [start, end]
+    if words and len(words) == num_words:
+        min_step = min(0.04, dur / max(1, num_words))
+        intervals: list[tuple[float, float, int]] = []
+        cursor = start
+        for idx, wt in enumerate(words):
+            remaining = num_words - idx - 1
+            max_ws = end - min_step * (remaining + 1)
+            ws = start if idx == 0 else max(cursor, min(max_ws, float(wt.start)))
+            max_we = end - min_step * remaining
+            if idx == num_words - 1:
+                we = end
+            else:
+                raw_next = float(words[idx + 1].start)
+                target_we = max(float(wt.end), raw_next)
+                we = max(ws + min_step, min(max_we, target_we))
+            we = max(ws, min(end, we))
+            intervals.append((round(ws, 4), round(we, 4), idx))
+            cursor = we
+        return intervals
+
+    # Smooth character-weighted interpolation strictly partitioned within [start, end]
+    weights = [
+        max(1.2, sum(1.6 if ord(ch) >= 128 else 0.7 for ch in tok))
+        for tok in word_tokens
+    ]
+    total_w = sum(weights) or float(num_words)
+    intervals = []
+    cursor = start
+    for idx, wt in enumerate(weights):
+        seg_dur = dur * (wt / total_w)
+        nxt = end if idx == num_words - 1 else min(end, cursor + seg_dur)
+        nxt = max(cursor, nxt)
+        intervals.append((round(cursor, 4), round(nxt, 4), idx))
+        cursor = nxt
+    return intervals
+
+
+def _draw_text_overlay_on_image(
+    img: Image.Image,
+    overlay: TextOverlay,
+    width: int,
+    height: int,
+) -> Image.Image:
+    """Composite a single freely positioned TextOverlay onto an existing full-frame RGBA image."""
+    clean_text = (overlay.text or "").strip()
+    if not clean_text or not overlay.visible:
+        return img
+
+    draw = ImageDraw.Draw(img)
+    scale = min(width, height) / 1080.0
+    font_px = max(10, int(round(overlay.font_size * scale)))
+    stroke_w = max(0, int(round(overlay.stroke_width * scale))) if overlay.stroke_width > 0 else 0
+    max_text_w = max(40, int(round(width * overlay.max_width_ratio)))
+
+    # Prefer English business font if text is purely ASCII and no explicit CJK font is required
+    is_ascii_only = all(ord(ch) < 128 for ch in clean_text)
+    font = _load_hk_font(
+        overlay.font_path,
+        font_px,
+        prefer_english=is_ascii_only and not overlay.font_path,
+        text=clean_text,
+    )
+    lines = _wrap_subtitle_line(clean_text, font, max_text_w, draw, stroke_w)
+    if not lines:
+        return img
+
+    line_gap = max(4, int(round(font_px * 0.24)))
+    row_metrics: list[tuple[int, int, int, int]] = []
+    total_h = 0
+    max_row_w = 0
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        row_metrics.append((tw, th, bbox[0], bbox[1]))
+        max_row_w = max(max_row_w, tw)
+        total_h += th
+    total_h += line_gap * (len(lines) - 1)
+
+    pad_x = max(8, int(round(font_px * 0.42)))
+    pad_y = max(5, int(round(font_px * 0.24)))
+    edge_pad = max(6, int(round(12 * scale)))
+
+    center_x = int(round(width * overlay.pos_x))
+    half_box_w = max_row_w // 2 + pad_x
+    min_cx = min(width // 2, edge_pad + half_box_w)
+    max_cx = max(width // 2, width - edge_pad - half_box_w)
+    center_x = max(min_cx, min(max_cx, center_x))
+
+    center_y = int(round(height * overlay.pos_y))
+    y_start = center_y - total_h // 2
+    min_y = edge_pad + pad_y
+    max_y = max(min_y, height - edge_pad - pad_y - total_h)
+    y_start = max(min_y, min(max_y, y_start))
+
+    # Optional semi-transparent rounded background box (alpha-composited so underlying layers aren't erased)
+    if overlay.bg_enabled and overlay.bg_opacity > 0.0:
+        box_left = max(edge_pad, center_x - max_row_w // 2 - pad_x)
+        box_right = min(width - edge_pad, center_x + max_row_w // 2 + pad_x)
+        box_top = max(edge_pad, y_start - pad_y)
+        box_bottom = min(height - edge_pad, y_start + total_h + pad_y)
+        radius = max(4, int(round(font_px * 0.24)))
+        bg_rgba = _hex_to_rgba(overlay.bg_color, overlay.bg_opacity)
+        bg_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        ImageDraw.Draw(bg_layer).rounded_rectangle([box_left, box_top, box_right, box_bottom], radius=radius, fill=bg_rgba)
+        img = Image.alpha_composite(img, bg_layer)
+        draw = ImageDraw.Draw(img)
+
+    # Optional soft Gaussian drop shadow
+    if overlay.shadow_enabled and overlay.shadow_opacity > 0.0:
+        shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        shadow_draw = ImageDraw.Draw(shadow_layer)
+        shadow_rgba = _hex_to_rgba("#000000", overlay.shadow_opacity)
+        sh_off = max(1, int(round(4 * scale)))
+        sh_blur = max(0.0, float(overlay.shadow_blur) * scale)
+        sy = y_start
+        for line, (tw, th, bx, by) in zip(lines, row_metrics, strict=True):
+            sx = center_x - tw // 2 - bx
+            shadow_draw.text(
+                (sx + sh_off, sy - by + sh_off),
+                line,
+                font=font,
+                fill=shadow_rgba,
+                stroke_width=stroke_w,
+                stroke_fill=shadow_rgba if stroke_w > 0 else None,
+            )
+            sy += th + line_gap
+        if sh_blur >= 0.6:
+            shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=sh_blur))
+        img = Image.alpha_composite(img, shadow_layer)
+        draw = ImageDraw.Draw(img)
+
+    text_rgba = _hex_to_rgba(overlay.text_color, 1.0)
+    stroke_rgba = _hex_to_rgba(overlay.stroke_color, 1.0)
+    y = y_start
+    for line, (tw, th, bx, by) in zip(lines, row_metrics, strict=True):
+        x = center_x - tw // 2 - bx
+        draw.text(
+            (x, y - by),
+            line,
+            font=font,
+            fill=text_rgba,
+            stroke_width=stroke_w,
+            stroke_fill=stroke_rgba if stroke_w > 0 else None,
+        )
+        y += th + line_gap
+
+    return img
+
+
+def render_subtitle_overlay_image(
+    width: int,
+    height: int,
+    primary_text: str,
+    secondary_text: str,
+    options: BurnInOptions,
+    *,
+    highlights: Optional[Sequence[str]] = None,
+    active_word_index: Optional[int] = None,
+    text_overlays: Optional[Sequence[TextOverlay]] = None,
+) -> Image.Image:
+    """Render a full-frame transparent RGBA PIL Image with pixel-exact HK Cantonese/English subtitles
+    and any freely positioned extra text overlays.
+
+    Supports drop shadow (Gaussian blur), per-word color emphasis (`highlights`), and
+    karaoke word-level highlighting (`word`, `pill`, `fill`). Shared by BOTH live browser
+    preview and FFmpeg hardsub burn-in for 100% WYSIWYG parity.
+    """
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    primary_text = (primary_text or "").strip()
+    secondary_text = (secondary_text or "").strip()
+    active_extra = [ov for ov in (text_overlays or []) if ov.visible and (ov.text or "").strip()]
+    if not primary_text and not secondary_text:
+        for ov in active_extra:
+            img = _draw_text_overlay_on_image(img, ov, width, height)
+        return img
+
+    draw = ImageDraw.Draw(img)
+    scale = min(width, height) / 1080.0
+    primary_size = max(10, int(round(options.font_size * scale)))
+    secondary_size = max(9, int(round(primary_size * 0.82)))
+    stroke_w = max(0, int(round(options.stroke_width * scale))) if options.stroke_width > 0 else 0
+    max_text_w = max(40, int(round(width * options.max_width_ratio)))
+
+    prefer_en_font = options.style == StyleMode.ENGLISH
+    font_primary = _load_hk_font(
+        options.font_path,
+        primary_size,
+        prefer_english=prefer_en_font,
+        text=primary_text,
+    )
+    font_secondary = _load_hk_font(
+        options.font_path,
+        secondary_size,
+        prefer_english=prefer_en_font or options.style in (StyleMode.SPOKEN_EN, StyleMode.WRITTEN_EN),
+        text=secondary_text,
+    )
+
+    primary_color = _hex_to_rgba(options.text_color, 1.0)
+    secondary_color = _hex_to_rgba(options.secondary_color, 1.0)
+    stroke_color = _hex_to_rgba(options.stroke_color, 1.0)
+    emphasis_color = _hex_to_rgba(options.emphasis_color, 1.0)
+    karaoke_color = _hex_to_rgba(options.karaoke_color, 1.0)
+    karaoke_text_color = _hex_to_rgba(options.karaoke_text_color, 1.0)
+
+    # Each row: (line_text, font, base_color, is_primary)
+    rendered_rows: list[tuple[str, ImageFont.FreeTypeFont, tuple[int, int, int, int], bool]] = []
+    for line in _wrap_subtitle_line(primary_text, font_primary, max_text_w, draw, stroke_w):
+        rendered_rows.append((line, font_primary, primary_color, True))
+    if secondary_text and secondary_text != primary_text:
+        for line in _wrap_subtitle_line(secondary_text, font_secondary, max_text_w, draw, stroke_w):
+            rendered_rows.append((line, font_secondary, secondary_color, False))
+
+    if not rendered_rows:
+        for ov in active_extra:
+            img = _draw_text_overlay_on_image(img, ov, width, height)
+        return img
+
+    line_gap = max(4, int(round(primary_size * 0.24)))
+    row_metrics: list[tuple[int, int, int, int]] = []
+    total_h = 0
+    max_row_w = 0
+    for text, fnt, _, _ in rendered_rows:
+        bbox = draw.textbbox((0, 0), text, font=fnt, stroke_width=stroke_w)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        row_metrics.append((tw, th, bbox[0], bbox[1]))
+        max_row_w = max(max_row_w, tw)
+        total_h += th
+    total_h += line_gap * (len(rendered_rows) - 1)
+
+    pad_x = max(8, int(round(primary_size * 0.42)))
+    pad_y = max(5, int(round(primary_size * 0.24)))
+    edge_pad = max(6, int(round(12 * scale)))
+
+    center_x = int(round(width * options.pos_x))
+    half_box_w = max_row_w // 2 + pad_x
+    min_cx = min(width // 2, edge_pad + half_box_w)
+    max_cx = max(width // 2, width - edge_pad - half_box_w)
+    center_x = max(min_cx, min(max_cx, center_x))
+
+    if options.margin_bottom is not None and options.pos_y == 0.86:
+        margin_px = max(6, int(round(options.margin_bottom * scale)))
+        y_start = height - margin_px - total_h
+    else:
+        center_y = int(round(height * options.pos_y))
+        y_start = center_y - total_h // 2
+
+    min_y = edge_pad + pad_y
+    max_y = max(min_y, height - edge_pad - pad_y - total_h)
+    y_start = max(min_y, min(max_y, y_start))
+
+    # Layer 1: Optional semi-transparent rounded background box
+    if options.bg_enabled and options.bg_opacity > 0.0:
+        box_left = max(edge_pad, center_x - max_row_w // 2 - pad_x)
+        box_right = min(width - edge_pad, center_x + max_row_w // 2 + pad_x)
+        box_top = max(edge_pad, y_start - pad_y)
+        box_bottom = min(height - edge_pad, y_start + total_h + pad_y)
+        radius = max(4, int(round(primary_size * 0.24)))
+        bg_rgba = _hex_to_rgba(options.bg_color, options.bg_opacity)
+        draw.rounded_rectangle(
+            [box_left, box_top, box_right, box_bottom],
+            radius=radius,
+            fill=bg_rgba,
+        )
+
+    # Layer 2: Soft Drop Shadow (Gaussian blurred RGBA layer composited cleanly under text)
+    use_shadow = bool(options.shadow_enabled and options.shadow_opacity > 0.0)
+    if use_shadow:
+        shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        shadow_draw = ImageDraw.Draw(shadow_layer)
+        shadow_rgba = _hex_to_rgba(options.shadow_color, options.shadow_opacity)
+        sh_off = max(1, int(round(options.shadow_offset * scale))) if options.shadow_offset > 0 else 0
+        sh_blur = max(0.0, float(options.shadow_blur) * scale)
+        sy = y_start
+        for (text, fnt, _, _), (tw, th, bx, by) in zip(rendered_rows, row_metrics, strict=True):
+            sx = center_x - tw // 2 - bx
+            shadow_draw.text(
+                (sx + sh_off, sy - by + sh_off),
+                text,
+                font=fnt,
+                fill=shadow_rgba,
+                stroke_width=stroke_w,
+                stroke_fill=shadow_rgba if stroke_w > 0 else None,
+            )
+            sy += th + line_gap
+        if sh_blur >= 0.6:
+            shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=sh_blur))
+        img = Image.alpha_composite(img, shadow_layer)
+        draw = ImageDraw.Draw(img)
+
+    # Layer 3: Foreground text (with per-word emphasis & karaoke word/pill/fill support)
+    has_highlights = bool(options.emphasis_enabled and highlights)
+    karaoke_mode = options.karaoke_mode if (active_word_index is not None and options.karaoke_mode != "off") else "off"
+    use_styled_primary = has_highlights or karaoke_mode != "off"
+
+    y = y_start
+    running_word_idx = 0
+    for (text, fnt, color, is_primary), (tw, th, bx, by) in zip(rendered_rows, row_metrics, strict=True):
+        x = center_x - tw // 2 - bx
+        if not is_primary or not use_styled_primary:
+            draw.text(
+                (x, y - by),
+                text,
+                font=fnt,
+                fill=color,
+                stroke_width=stroke_w,
+                stroke_fill=stroke_color if stroke_w > 0 else None,
+            )
+            y += th + line_gap
+            continue
+
+        # Styled primary line: draw token-by-token using prefix measurements for exact kerning
+        emph_mask = _compute_emphasis_mask(text, highlights) if has_highlights else [False] * len(text)
+        tokens = _tokenize_line_words(text)
+        char_pos = 0
+        pill_pad_x = max(3, int(round(primary_size * 0.16)))
+        pill_pad_y = max(2, int(round(primary_size * 0.10)))
+        pill_radius = max(4, int(round(primary_size * 0.22)))
+
+        # First pass: draw karaoke pill background so it sits cleanly behind foreground text
+        token_layout: list[tuple[str, bool, int, int, float, float]] = []
+        for tok, is_word in tokens:
+            prefix_w = draw.textlength(text[:char_pos], font=fnt) if char_pos > 0 else 0.0
+            tok_w = draw.textlength(tok, font=fnt)
+            tok_word_idx = running_word_idx if is_word else -1
+            if is_word:
+                running_word_idx += 1
+            tok_emph = any(emph_mask[char_pos : char_pos + len(tok)])
+            token_layout.append((tok, is_word, tok_word_idx, 1 if tok_emph else 0, prefix_w, tok_w))
+            char_pos += len(tok)
+
+        if karaoke_mode == "pill":
+            for _tok, is_word, tok_word_idx, _, prefix_w, tok_w in token_layout:
+                if is_word and tok_word_idx == active_word_index:
+                    px0 = x + prefix_w - pill_pad_x
+                    px1 = x + prefix_w + tok_w + pill_pad_x
+                    py0 = y - pill_pad_y
+                    py1 = y + th + pill_pad_y
+                    draw.rounded_rectangle([px0, py0, px1, py1], radius=pill_radius, fill=karaoke_color)
+
+        # Second pass: draw foreground tokens with exact color & stroke
+        for tok, is_word, tok_word_idx, is_emph, prefix_w, _ in token_layout:
+            tx = x + prefix_w
+            tok_fill = color
+            tok_stroke_w = stroke_w
+            tok_stroke_fill = stroke_color if stroke_w > 0 else None
+
+            if karaoke_mode == "pill" and is_word and tok_word_idx == active_word_index:
+                tok_fill = karaoke_text_color
+                tok_stroke_w = 0
+                tok_stroke_fill = None
+            elif karaoke_mode == "word" and is_word and tok_word_idx == active_word_index:
+                tok_fill = karaoke_color
+            elif karaoke_mode == "fill" and is_word and tok_word_idx <= active_word_index:
+                tok_fill = karaoke_color
+            elif is_emph:
+                tok_fill = emphasis_color
+
+            draw.text(
+                (tx, y - by),
+                tok,
+                font=fnt,
+                fill=tok_fill,
+                stroke_width=tok_stroke_w,
+                stroke_fill=tok_stroke_fill,
+            )
+
+        y += th + line_gap
+
+    for ov in active_extra:
+        img = _draw_text_overlay_on_image(img, ov, width, height)
+
+    return img
+
+
+def render_subtitle_overlay_png(
+    out_path: Path,
+    width: int,
+    height: int,
+    primary_text: str,
+    secondary_text: str,
+    options: BurnInOptions,
+    *,
+    highlights: Optional[Sequence[str]] = None,
+    active_word_index: Optional[int] = None,
+    text_overlays: Optional[Sequence[TextOverlay]] = None,
+) -> None:
+    """Save rendered transparent RGBA subtitle frame to a PNG file."""
+    img = render_subtitle_overlay_image(
+        width,
+        height,
+        primary_text,
+        secondary_text,
+        options,
+        highlights=highlights,
+        active_word_index=active_word_index,
+        text_overlays=text_overlays,
+    )
+    img.save(out_path, format="PNG")
+
+
+def render_subtitle_overlay_bytes(
+    width: int,
+    height: int,
+    primary_text: str,
+    secondary_text: str,
+    options: BurnInOptions,
+    *,
+    highlights: Optional[Sequence[str]] = None,
+    active_word_index: Optional[int] = None,
+    text_overlays: Optional[Sequence[TextOverlay]] = None,
+) -> bytes:
+    """Return rendered transparent RGBA subtitle frame as PNG bytes for live preview."""
+    img = render_subtitle_overlay_image(
+        width,
+        height,
+        primary_text,
+        secondary_text,
+        options,
+        highlights=highlights,
+        active_word_index=active_word_index,
+        text_overlays=text_overlays,
+    )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+

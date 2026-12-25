@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HKSRT · 香港創作者本機字幕工作站</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">HK</div>
+        <div class="brand-text">
+          <h1>HKSRT <span class="brand-sub">香港字幕工作站</span></h1>
+          <p class="brand-tagline">香港內容創作者本機字幕工具 · 粵語 · 書面語 · 英語 · Apple Silicon MLX</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="mode-switcher" role="group" aria-label="介面模式">
+          <button id="btnModeSimple" type="button" class="mode-btn active" data-ui-mode="simple" title="新手與中小企專用：三步一鍵生成並下載字幕影片">⚡ 簡易模式</button>
+          <button id="btnModePro" type="button" class="mode-btn" data-ui-mode="pro" title="完整專業工作站：波形多軌、額外文字、進階特效與雙語校對">🎛️ 進階模式</button>
+        </div>
+        <span id="sseStatus" class="status-pill status-ok" title="本機後端連線狀態">
+          <span class="dot"></span> 本機引擎就緒
+        </span>
+        <button id="btnOpenGlossary" class="btn btn-ghost">自訂詞庫</button>
+        <button id="btnOpenSettings" class="btn btn-ghost">模型與設定</button>
+        <button id="btnTopUpload" class="btn btn-primary">+ 匯入影片 / 音訊</button>
+        <input id="fileInput" type="file" multiple accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,.ts,.mp3,.m4a,.wav,.flac,.aac,.ogg,.opus" hidden />
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Workspace (Pro Mode — Preserved 100% Intact) -->
+    <main id="proWorkspace" class="workspace hidden">
+      <!-- Left Rail: Batch Queue & Projects -->
+      <aside class="panel queue-panel">
+        <div class="panel-header">
+          <h2>批量任務隊列</h2>
+          <span id="projectCount" class="badge">0</span>
+        </div>
+
+        <!-- Drag & Drop Batch Upload Zone -->
+        <div id="dropZone" class="dropzone" tabindex="0" role="button" aria-label="拖拉影片或音訊檔案到此處">
+          <div class="dropzone-icon">🎬</div>
+          <div class="dropzone-title">拖拉影片或音訊到呢度</div>
+          <div class="dropzone-hint">支援批量拖放 MP4 / MOV / MKV / MP3 / M4A / WAV</div>
+        </div>
+
+        <!-- Quick Batch Options -->
+        <div class="batch-options">
+          <div class="option-row">
+            <label for="quickSourceLang">原聲語言</label>
+            <select id="quickSourceLang" class="select-sm">
+              <option value="yue">香港廣東話 (粵語)</option>
+              <option value="en">英文 (English)</option>
+            </select>
+          </div>
+          <div class="option-row">
+            <label for="quickModel">語音辨識模型</label>
+            <select id="quickModel" class="select-sm"></select>
+          </div>
+          <div class="option-row">
+            <label for="quickStyle">生成風格</label>
+            <select id="quickStyle" class="select-sm">
+              <option value="both">口語 + 港式書面語（推薦）</option>
+              <option value="pure_written">純中文書面語（港台通用・無中英夾雜）</option>
+              <option value="spoken_en">口語 + 英文（中英雙語）</option>
+              <option value="written_en">書面語 + 英文（中英雙語）</option>
+              <option value="spoken">只生成廣東話口語（粵文）</option>
+              <option value="written">只生成港式書面語</option>
+              <option value="english">只生成英文字幕 (English)</option>
+              <option value="all">三語全生成（口語 + 書面語 + 英文）</option>
+            </select>
+          </div>
+          <div class="option-row">
+            <label for="quickProofread">文字校對（自動修粵語／英文錯字）</label>
+            <select id="quickProofread" class="select-sm">
+              <option value="local_llm" selected>啟用 · 本地 AI 語境校對 (雙模型推薦)</option>
+              <option value="rules">啟用 · 規則快速校對（即時免模型）</option>
+              <option value="off">關閉</option>
+            </select>
+          </div>
+          <div class="option-row">
+            <label for="quickEngine">轉換引擎</label>
+            <select id="quickEngine" class="select-sm">
+              <option value="rules">即時粵文詞庫規則（免下載）</option>
+              <option value="local_llm">本地 AI 模型 (MLX LLM)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Project List -->
+        <div id="projectList" class="project-list">
+          <div class="empty-hint">未有項目，拖拉影片即刻開始！</div>
+        </div>
+
+        <!-- Bottom-Left Queue: Baked-In Hardsub MP4 Queue -->
+        <div class="burn-queue-section">
+          <div class="panel-header burn-queue-header">
+            <div class="burn-queue-title-wrap">
+              <h2>硬字幕 MP4 隊列</h2>
+              <span id="burnQueueCount" class="badge">0</span>
+            </div>
+            <button id="btnClearBurned" type="button" class="btn btn-danger-ghost btn-xs" title="清空所有已完成嘅硬字幕 MP4 並釋放空間" disabled>清空已完成</button>
+          </div>
+          <div id="burnQueueList" class="burn-queue-list">
+            <div class="empty-hint empty-hint-sm">未有已燒錄或排隊中嘅硬字幕 MP4</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Column: Video Player, Live Preview, Waveform & Export/Hardsub -->
+      <section class="panel stage-panel">
+        <div id="emptyStage" class="empty-stage">
+          <div class="empty-stage-card">
+            <div class="empty-stage-badge">100% 本機離線運行 · 專為香港內容創作者打造</div>
+            <h3>拖入一條或多條影片，自動生成粵語、港式書面語及英文字幕</h3>
+            <p>支援廣東話口語（粵文）、港式書面語、英文字幕與中英雙語自由切換、自動文字校對、自訂香港詞庫修正、SRT/VTT 匯出同 4K PingFang HK 硬字幕燒錄。</p>
+            <div class="empty-stage-actions">
+              <button id="btnEmptyUpload" class="btn btn-primary btn-lg">選擇影片 / 音訊開始</button>
+              <button id="btnEmptyGlossary" class="btn btn-ghost btn-lg">設定香港詞庫</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="activeStage" class="active-stage hidden">
+          <!-- Stage Header -->
+          <div class="stage-header">
+            <div class="stage-title-wrap">
+              <h2 id="stageTitle" class="stage-title">—</h2>
+              <span id="stageMeta" class="stage-meta"></span>
+            </div>
+            <div class="stage-header-actions">
+              <button id="btnReTranscribe" type="button" class="btn btn-primary btn-sm" title="使用左側語言、模型與參考原稿開始辨識字幕">✨ 開始辨識字幕</button>
+              <button id="btnDeleteProject" type="button" class="btn btn-danger-ghost btn-sm" title="刪除此項目">刪除</button>
+            </div>
+          </div>
+
+          <!-- Progress Banner (shown while processing / converting / burning) -->
+          <div id="progressBanner" class="progress-banner hidden">
+            <div class="progress-banner-top">
+              <span id="progressMessage">處理中...</span>
+              <span id="progressPercent" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <!-- Video / Audio Player Container -->
+          <div id="playerWrap" class="player-wrap">
+            <video id="videoPlayer" class="video-el" playsinline preload="metadata"></video>
+            <audio id="audioTrack" preload="auto"></audio>
+            <div id="audioPlaceholder" class="audio-placeholder hidden">
+              <div class="audio-icon">🎙️</div>
+              <div class="audio-label">純音訊模式</div>
+            </div>
+            <!-- Exact Video-Frame WYSIWYG Subtitle Stage (Draggable + Pixel-Exact PNG Preview) -->
+            <div id="subtitleStage" class="subtitle-stage">
+              <div id="snapGuideV" class="snap-guide snap-guide-v hidden"></div>
+              <div id="snapGuideH" class="snap-guide snap-guide-h hidden"></div>
+              <img id="exactOverlayImg" class="exact-overlay-img hidden" alt="" draggable="false" />
+              <div id="extraTextLayer" class="extra-text-layer"></div>
+              <div id="subtitleDragHandle" class="subtitle-drag-handle hidden" title="按住並拖拉即可隨意調整字幕位置">
+                <div id="subtitleOverlayBox" class="subtitle-overlay-box"><div id="overlayPrimary" class="overlay-primary"></div><div id="overlaySecondary" class="overlay-secondary"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Draggable Preview Height Resize Handle -->
+          <div
+            id="playerResizeHandle"
+            class="player-resize-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="拖拉調整影片預覽高度"
+            tabindex="0"
+            title="上下拖拉調整影片預覽框高度 · 雙擊重設預設高度"
+          >
+            <span class="player-resize-grip" aria-hidden="true"></span>
+            <span id="playerResizeBadge" class="player-resize-badge mono hidden"></span>
+          </div>
+
+          <!-- Player Controls -->
+          <div class="player-controls">
+            <div class="controls-left">
+              <button id="btnPlayPause" class="btn btn-primary btn-sm" title="播放 / 暫停 (Space)">▶ 播放</button>
+              <button id="btnStepBack" class="btn btn-ghost btn-sm" title="後退 2 秒">-2s</button>
+              <button id="btnStepFwd" class="btn btn-ghost btn-sm" title="前進 2 秒">+2s</button>
+              <span id="timeDisplay" class="time-display mono">00:00.00 / 00:00.00</span>
+            </div>
+            <div class="controls-right">
+              <button id="btnMute" class="btn btn-ghost btn-xs" title="靜音 / 取消靜音">🔊</button>
+              <input id="volumeSlider" class="volume-slider" type="range" min="0" max="100" value="100" title="音量" />
+              <select id="playbackRate" class="select-xs" title="播放速度">
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+              </select>
+              <button id="btnQuickAddText" type="button" class="btn btn-secondary btn-xs" title="喺影片任意位置加上自訂文字（標題、水印或限時註解）">+ 加文字</button>
+              <label class="toggle-inline">
+                <input id="toggleOverlay" type="checkbox" checked />
+                <span>預覽字幕</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Interactive Waveform, Cue & Extra Text Multi-Track Timeline -->
+          <div class="timeline-wrap">
+            <div class="timeline-toolbar">
+              <span class="timeline-hint">波形跳轉 · 黃軌拖拉字幕 / 藍軌拖拉額外文字左右邊界調時長</span>
+              <div class="timeline-zoom-group">
+                <span id="timelineTrackSummary" class="timeline-track-summary hidden"></span>
+                <button id="btnTimelineZoomOut" type="button" class="icon-btn" title="縮小時間軸">−</button>
+                <button id="btnTimelineZoomReset" type="button" class="icon-btn mono" title="重設時間軸縮放 (1×)">1×</button>
+                <button id="btnTimelineZoomIn" type="button" class="icon-btn" title="放大時間軸，方便精準拉邊界">+</button>
+              </div>
+            </div>
+            <div id="timelineCanvasScroll" class="timeline-canvas-scroll">
+              <canvas id="waveformCanvas" class="waveform-canvas" height="86"></canvas>
+            </div>
+            <div id="timelineScrollWrap" class="timeline-scroll-wrap hidden">
+              <input id="timelineScroll" type="range" min="0" max="1000" value="0" aria-label="時間軸捲動位置" />
+            </div>
+          </div>
+
+          <!-- Export & Hardsub Burn-In Dock -->
+          <div class="export-dock">
+            <div class="dock-tabs">
+              <button class="dock-tab active" data-dock="export">匯出字幕檔 (SRT / VTT / ASS)</button>
+              <button class="dock-tab" data-dock="hardsub">燒錄硬字幕影片 (MP4)</button>
+              <button class="dock-tab" data-dock="overlays">✏️ 額外文字 <span id="overlayCountBadge" class="badge-mini">0</span></button>
+            </div>
+
+            <!-- Export Subtitles Pane -->
+            <div id="dockExport" class="dock-pane">
+              <div class="export-row">
+                <div class="export-style-info">
+                  目前匯出風格：<strong id="exportStyleLabel">廣東話口語（粵文）</strong>
+                  <span class="muted">（可喺右邊隨時切換口語 / 港式書面語 / 雙語對照）</span>
+                </div>
+                <div class="export-buttons">
+                  <button class="btn btn-primary btn-sm" data-export="srt">下載 .SRT</button>
+                  <button class="btn btn-secondary btn-sm" data-export="vtt">下載 .VTT</button>
+                  <button class="btn btn-ghost btn-sm" data-export="ass">.ASS</button>
+                  <button class="btn btn-ghost btn-sm" data-export="txt">.TXT 純文字</button>
+                  <button class="btn btn-ghost btn-sm" data-export="json">.JSON</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Hardsub Burn-in Pane -->
+            <div id="dockHardsub" class="dock-pane hidden">
+              <div class="hardsub-top-bar">
+                <label class="field hardsub-res-field">
+                  <span>輸出解像度（保持原比例）</span>
+                  <select id="burnResolution" class="select-sm">
+                    <option value="source">保持原片解像度</option>
+                    <option value="4k">4K (2160p)</option>
+                    <option value="1440p">2K (1440p)</option>
+                    <option value="1080p">1080p Full HD</option>
+                    <option value="720p">720p HD</option>
+                    <option value="480p">480p SD</option>
+                  </select>
+                </label>
+                <label class="field hardsub-fps-field">
+                  <span>輸出幀率 (FPS)</span>
+                  <select id="burnFps" class="select-sm">
+                    <option value="source">保持原片幀率</option>
+                    <option value="60">60 fps（流暢）</option>
+                    <option value="30">30 fps（檔案細）</option>
+                    <option value="24">24 fps（電影感）</option>
+                  </select>
+                </label>
+                <button id="btnStartBurnIn" class="btn btn-primary hardsub-go-btn">開始燒錄硬字幕 MP4</button>
+              </div>
+              <div id="hardsubOutputs" class="hardsub-outputs"></div>
+              <div class="style-preset-bar">
+                <div class="style-preset-head">
+                  <span class="style-preset-label">🎨 樣式預設</span>
+                  <div id="stylePresetChips" class="style-preset-chips"></div>
+                  <button type="button" id="btnToggleSavePreset" class="btn btn-secondary btn-xs" title="將目前字體、大小、位置、顏色及底框儲存為一鍵樣式預設">+ 存為預設</button>
+                </div>
+                <div id="savePresetForm" class="save-preset-form hidden">
+                  <input id="presetNameInput" type="text" maxlength="60" placeholder="輸入預設名稱（例如：美股英文財經風、廣東話 Reels；同名會覆蓋更新）" />
+                  <button type="button" id="btnConfirmSavePreset" class="btn btn-primary btn-xs">儲存預設</button>
+                  <button type="button" id="btnCancelSavePreset" class="btn btn-ghost btn-xs">取消</button>
+                </div>
+              </div>
+              <div class="pos-preset-bar">
+                <span class="pos-hint">💡 直接喺影片上<strong>按住字幕拖拉</strong>位置（預覽與成品 100% 一致）</span>
+                <div class="pos-presets">
+                  <button type="button" class="btn btn-ghost btn-xs" data-pos-preset="top">頂部</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-pos-preset="middle">置中</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-pos-preset="bottom">底部</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-pos-preset="center-x">水平置中</button>
+                </div>
+              </div>
+              <div class="hardsub-grid">
+                <label class="field">
+                  <span>燒錄風格</span>
+                  <select id="burnStyle" class="select-sm">
+                    <option value="spoken">廣東話口語（粵文）</option>
+                    <option value="written">港式書面語</option>
+                    <option value="english">英文字幕 (English)</option>
+                    <option value="bilingual">口語 + 書面語</option>
+                    <option value="spoken_en">粵英雙語（上口語 / 下英文）</option>
+                    <option value="written_en">中英雙語（上書面語 / 下英文）</option>
+                    <option value="translated">指定對譯語言（純譯文）</option>
+                    <option value="source_translated">雙語對譯（上原文 / 下譯文）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>字幕字體</span>
+                  <select id="burnFont" class="select-sm"></select>
+                </label>
+                <label class="field">
+                  <span>字體大小 (<span id="burnSizeVal">56</span>)</span>
+                  <input id="burnFontSize" type="range" min="18" max="120" value="56" />
+                </label>
+                <label class="field">
+                  <span>垂直位置 Y (<span id="burnPosYVal">86</span>%)</span>
+                  <input id="burnPosY" type="range" min="8" max="94" value="86" />
+                </label>
+                <label class="field">
+                  <span>水平位置 X (<span id="burnPosXVal">50</span>%)</span>
+                  <input id="burnPosX" type="range" min="10" max="90" value="50" />
+                </label>
+                <label class="field">
+                  <span>每行最大寬度 (<span id="burnMaxWidthVal">88</span>%)</span>
+                  <input id="burnMaxWidth" type="range" min="40" max="96" value="88" />
+                </label>
+                <label class="field">
+                  <span>描邊粗幼 (<span id="burnStrokeVal">3</span>)</span>
+                  <input id="burnStrokeWidth" type="range" min="0" max="10" value="3" />
+                </label>
+                <label class="field">
+                  <span>半透明底框 (<span id="burnBgVal">58</span>%)</span>
+                  <input id="burnBgOpacity" type="range" min="0" max="100" value="58" />
+                </label>
+                <label class="field">
+                  <span>逐字高亮 / 卡拉 OK</span>
+                  <select id="burnKaraokeMode" class="select-sm">
+                    <option value="off">關閉（標準字幕）</option>
+                    <option value="pill">高亮底色膠囊（Reels 爆款）</option>
+                    <option value="word">逐字變色高亮</option>
+                    <option value="fill">卡拉 OK 進度掃過</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>軟陰影 Drop Shadow (<span id="burnShadowVal">72</span>%)</span>
+                  <input id="burnShadowOpacity" type="range" min="0" max="100" value="72" />
+                </label>
+                <label class="field">
+                  <span>陰影柔化模糊 (<span id="burnShadowBlurVal">6</span>px)</span>
+                  <input id="burnShadowBlur" type="range" min="0" max="18" value="6" />
+                </label>
+                <label class="field">
+                  <span>主字 / 副字 / 描邊色</span>
+                  <div class="color-pair">
+                    <input id="burnTextColor" type="color" value="#FFFFFF" title="主字幕顏色" />
+                    <input id="burnSecondaryColor" type="color" value="#FDE047" title="雙語副字幕顏色" />
+                    <input id="burnStrokeColor" type="color" value="#000000" title="文字描邊顏色" />
+                  </div>
+                </label>
+                <label class="field">
+                  <span>重點字 / 卡拉OK / 膠囊字色</span>
+                  <div class="color-pair">
+                    <input id="burnEmphasisColor" type="color" value="#FACC15" title="單字／重點強調顏色" />
+                    <input id="burnKaraokeColor" type="color" value="#FDE047" title="逐字高亮 / 膠囊底色" />
+                    <input id="burnKaraokeTextColor" type="color" value="#111827" title="膠囊模式高亮文字色" />
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <!-- Extra Free-Positioned Text Overlays Pane -->
+            <div id="dockOverlays" class="dock-pane hidden">
+              <div class="ov-toolbar">
+                <button id="btnAddOverlayCustom" type="button" class="btn btn-primary btn-xs">+ 新增文字</button>
+                <button id="btnAddOverlayTitle" type="button" class="btn btn-secondary btn-xs">+ 頂部固定標題</button>
+                <button id="btnAddOverlayBadge" type="button" class="btn btn-ghost btn-xs">+ 角落水印</button>
+                <button id="btnAddOverlayCallout" type="button" class="btn btn-ghost btn-xs">+ 當前時間註解</button>
+                <span class="muted ov-toolbar-hint">💡 直接喺影片上按住文字拖拉到任意位置，燒錄 MP4 會一併合成</span>
+              </div>
+
+              <div id="textOverlayList" class="ov-layer-list"></div>
+
+              <div id="textOverlayEditor" class="ov-editor hidden">
+                <div class="ov-editor-top">
+                  <textarea id="ovText" class="ov-textarea" rows="2" placeholder="輸入要顯示於影片上嘅額外文字（支援多行）..."></textarea>
+                </div>
+
+                <div class="ov-timing-bar">
+                  <label class="toggle-inline">
+                    <input id="ovFullDuration" type="checkbox" checked />
+                    <span>全程顯示</span>
+                  </label>
+                  <div id="ovTimeRangeRow" class="ov-time-range hidden">
+                    <span class="muted">時間：</span>
+                    <input id="ovStart" type="text" class="time-input" value="00:00.00" title="開始時間" />
+                    <button id="btnOvStartNow" type="button" class="icon-btn" title="設為目前播放時間">⏱</button>
+                    <span class="muted">→</span>
+                    <input id="ovEnd" type="text" class="time-input" value="00:03.00" title="結束時間" />
+                    <button id="btnOvEndNow" type="button" class="icon-btn" title="設為目前播放時間">⏱</button>
+                  </div>
+                  <div class="ov-pos-pills">
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="tl">左上</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="tc">頂中</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="tr">右上</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="cc">正中</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="bl">左下</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="bc">底中</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ov-pos="br">右下</button>
+                  </div>
+                </div>
+
+                <div class="hardsub-grid">
+                  <label class="field">
+                    <span>字體</span>
+                    <select id="ovFont" class="select-sm"></select>
+                  </label>
+                  <label class="field">
+                    <span>字體大小 (<span id="ovFontSizeVal">56</span>)</span>
+                    <input id="ovFontSize" type="range" min="14" max="160" value="56" />
+                  </label>
+                  <label class="field">
+                    <span>最大寬度 (<span id="ovMaxWidthVal">88</span>%)</span>
+                    <input id="ovMaxWidth" type="range" min="20" max="98" value="88" />
+                  </label>
+                  <label class="field">
+                    <span>水平位置 X (<span id="ovPosXVal">50</span>%)</span>
+                    <input id="ovPosX" type="range" min="5" max="95" value="50" />
+                  </label>
+                  <label class="field">
+                    <span>垂直位置 Y (<span id="ovPosYVal">14</span>%)</span>
+                    <input id="ovPosY" type="range" min="5" max="95" value="14" />
+                  </label>
+                  <label class="field">
+                    <span>底框透明度 (<span id="ovBgOpacityVal">62</span>%)</span>
+                    <input id="ovBgOpacity" type="range" min="0" max="100" value="62" />
+                  </label>
+                  <label class="field">
+                    <span>描邊粗幼 (<span id="ovStrokeWidthVal">3</span>)</span>
+                    <input id="ovStrokeWidth" type="range" min="0" max="10" value="3" />
+                  </label>
+                  <label class="field">
+                    <span>字色 / 底框色 / 描邊色</span>
+                    <div class="color-pair">
+                      <input id="ovTextColor" type="color" value="#FFFFFF" title="文字顏色" />
+                      <input id="ovBgColor" type="color" value="#000000" title="底框顏色" />
+                      <input id="ovStrokeColor" type="color" value="#000000" title="描邊顏色" />
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>軟陰影</span>
+                    <label class="toggle-inline" style="height:28px;">
+                      <input id="ovShadowEnabled" type="checkbox" checked />
+                      <span>啟用 Drop Shadow</span>
+                    </label>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Multi-Language Subtitle Editor -->
+      <section class="panel editor-panel">
+        <div class="panel-header editor-header">
+          <div class="style-segmented" role="tablist" aria-label="字幕風格切換">
+            <button class="seg-btn active" data-style="spoken">粵語口語</button>
+            <button class="seg-btn" data-style="written">書面語</button>
+            <button class="seg-btn" data-style="english">英文</button>
+            <button class="seg-btn" data-style="bilingual">口語+書面</button>
+            <button class="seg-btn" data-style="spoken_en">口語+英</button>
+            <button class="seg-btn" data-style="written_en">書面+英</button>
+            <button id="segBtnTranslated" class="seg-btn hidden" data-style="translated">譯文</button>
+            <button id="segBtnSourceTranslated" class="seg-btn hidden" data-style="source_translated">原文+譯文</button>
+          </div>
+          <span id="saveState" class="save-state">已儲存</span>
+        </div>
+
+        <!-- Conversion & Editor Action Bar -->
+        <div class="editor-toolbar">
+          <div class="convert-group">
+            <select id="convertEngine" class="select-xs" title="選擇文字校對及口語/書面語轉換引擎">
+              <option value="rules">規則即時引擎</option>
+              <option value="local_llm">本地 AI (MLX LLM)</option>
+            </select>
+            <button id="btnProofread" class="btn btn-primary btn-xs" title="自動檢查並修正粵語同音錯字或英文拼寫／大小寫／標點">✨ 文字校對</button>
+            <button id="btnAutoHighlight" class="btn btn-secondary btn-xs" title="由本地 AI 自動分析對白重點並標記轉色強調詞（之後可逐句手動微調）">🎯 AI 標記重點</button>
+            <button id="btnClearHighlights" class="btn btn-ghost btn-xs hidden" title="清除所有已標記的重點強調詞">清除重點</button>
+            <button id="btnToWritten" class="btn btn-secondary btn-xs" title="將廣東話口語轉換成港式書面語">口語→書面</button>
+            <button id="btnToPureWritten" class="btn btn-secondary btn-xs" title="由現有字幕直接轉成完全純繁體中文書面語（港台通用，所有英文自動翻成中文，保留原粵語同港式書面語軌道）">→ 純中文書面語</button>
+            <button id="btnToSpoken" class="btn btn-ghost btn-xs" title="將港式書面語轉換成廣東話口語">書面→口語</button>
+            <button id="btnToEnglish" class="btn btn-secondary btn-xs" title="以本地 AI 將字幕翻譯成地道英文字幕並自動校對">→ 英文</button>
+            <button id="btnEnToSpoken" class="btn btn-ghost btn-xs" title="以本地 AI 將英文字幕翻譯成香港廣東話口語">英→粵語</button>
+            <button id="btnToggleTranslate" class="btn btn-secondary btn-xs" title="在現有字幕上直接對譯成日文、韓文、簡體、台灣繁體、西班牙文等任何指定語言">🌐 對譯語言</button>
+          </div>
+          <div class="tool-group">
+            <button id="btnUndo" class="btn btn-ghost btn-xs" title="復原上一步 (⌘Z)" disabled>↶ 復原</button>
+            <button id="btnRedo" class="btn btn-ghost btn-xs" title="重做 (⇧⌘Z)" disabled>↷ 重做</button>
+            <button id="btnToggleBackups" class="btn btn-ghost btn-xs" title="檢視及一鍵還原自動備份嘅字幕版本">🕒 備份</button>
+            <button id="btnImportSubtitles" class="btn btn-ghost btn-xs" title="匯入現有 .SRT 或 .VTT 字幕檔（亦可直接拖放到下方字幕列表）">⬆ 匯入 SRT/VTT</button>
+            <input id="subtitleImportInput" type="file" accept=".srt,.vtt" hidden />
+            <button id="btnToggleRefScript" class="btn btn-ghost btn-xs" title="貼上提詞器原稿供本地 AI 校對對照專有名詞（保留臨時脫稿內容）">📄 參考原稿</button>
+            <button id="btnToggleFind" class="btn btn-ghost btn-xs" title="搜尋及取代">搜尋取代</button>
+            <button id="btnApplyGlossary" class="btn btn-ghost btn-xs" title="套用香港自訂詞庫修正">套用詞庫</button>
+            <button id="btnAddCue" class="btn btn-ghost btn-xs" title="在目前播放位置新增字幕">+ 新增</button>
+          </div>
+        </div>
+
+        <!-- Inline Find & Replace Drawer -->
+        <div id="findReplaceBar" class="find-replace-bar hidden">
+          <input id="findInput" type="text" placeholder="搜尋字詞（如：系咪）" />
+          <input id="replaceInput" type="text" placeholder="取代為（如：係咪）" />
+          <button id="btnDoReplace" class="btn btn-primary btn-xs">全部取代</button>
+          <button id="btnCloseFind" class="btn btn-ghost btn-xs">✕</button>
+        </div>
+
+        <!-- Inline Reference Script Drawer (Teleprompter / Transcript Reference for AI Proofreading) -->
+        <div id="referenceScriptBar" class="ref-script-bar hidden">
+          <div class="ref-script-head">
+            <div class="ref-script-title">
+              <strong>📄 參考原稿（提詞器腳本）</strong>
+              <span class="muted">僅作拼字與專有名詞對照，保留臨時脫稿內容</span>
+            </div>
+            <div class="ref-script-actions">
+              <span id="refScriptCount" class="mono muted">0 字</span>
+              <button id="btnProofreadWithScript" type="button" class="btn btn-primary btn-xs" title="使用本地 AI 模型對照參考原稿校對字幕">✨ 帶原稿 AI 校對</button>
+              <button id="btnClearRefScript" type="button" class="btn btn-ghost btn-xs">清空</button>
+              <button id="btnCloseRefScript" type="button" class="btn btn-ghost btn-xs">✕</button>
+            </div>
+          </div>
+          <textarea
+            id="referenceScriptInput"
+            rows="4"
+            placeholder="貼上你嘅英文或粵語提詞器原稿（例如 Anta、Xtep、Bain、Jaecoo、constant currency 等專有名詞）。本地 AI 校對會以原稿拼字為準，同時保留你臨時脫稿講嘅內容..."
+          ></textarea>
+        </div>
+
+        <!-- Inline Direct Multi-Language Translation Drawer -->
+        <div id="translateBar" class="translate-bar hidden">
+          <div class="translate-head">
+            <strong>🌐 直接對譯指定語言</strong>
+            <span class="muted">保留原有時間軸與原字幕，以本機 AI 離線生成指定語言雙語對譯或純譯文</span>
+            <button id="btnCloseTranslate" type="button" class="btn btn-ghost btn-xs">✕</button>
+          </div>
+          <div class="translate-row">
+            <select id="translateSourceField" class="select-xs" title="選擇要翻譯嘅來源字幕軌道">
+              <option value="auto">來源：目前字幕（自動）</option>
+              <option value="spoken_text">來源：粵語口語</option>
+              <option value="written_text">來源：港式書面語</option>
+              <option value="english_text">來源：英文字幕</option>
+            </select>
+            <span class="muted">→</span>
+            <select id="translateTargetLang" class="select-xs" title="選擇目標對譯語言">
+              <option value="ja">日文 (日本語)</option>
+              <option value="custom">自訂語言...</option>
+            </select>
+            <input id="translateCustomLang" type="text" class="translate-custom-input hidden" maxlength="50" placeholder="輸入語言（如：Italian、粵語輕鬆口語）" />
+            <select id="translateDisplayMode" class="select-xs" title="對譯完成後嘅檢視方式">
+              <option value="bilingual">顯示：雙語對譯（原文+譯文）</option>
+              <option value="translated_only">顯示：純譯文</option>
+            </select>
+            <button id="btnRunTranslate" type="button" class="btn btn-primary btn-xs">🌐 開始對譯</button>
+          </div>
+        </div>
+
+        <!-- Inline Automatic Subtitle Backups Drawer -->
+        <div id="backupsBar" class="backups-bar hidden">
+          <div class="backups-head">
+            <strong>🕒 字幕自動備份歷史</strong>
+            <span class="muted">每次重新辨識、翻譯、轉換、校對或匯入前都會自動存檔，隨時一鍵還原</span>
+            <button id="btnCloseBackups" type="button" class="btn btn-ghost btn-xs">✕</button>
+          </div>
+          <div id="backupsList" class="backups-list"></div>
+        </div>
+
+        <!-- Proofread Diff Summary Banner -->
+        <div id="proofreadBanner" class="proofread-banner hidden">
+          <div class="proofread-banner-head">
+            <span id="proofreadSummary">✨ 文字校對完成</span>
+            <div class="proofread-banner-actions">
+              <button id="btnToggleProofreadDiff" type="button" class="btn btn-ghost btn-xs">展開修正明細</button>
+              <button id="btnCloseProofreadBanner" type="button" class="btn btn-ghost btn-xs">✕</button>
+            </div>
+          </div>
+          <div id="proofreadDiffList" class="proofread-diff-list hidden"></div>
+        </div>
+
+        <!-- Cue List -->
+        <div id="cueList" class="cue-list">
+          <div class="empty-hint">選擇或上傳影片後，字幕會顯示喺呢度，點擊任何一句即可跳轉預覽同直接編輯。</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Ultra-Simple 3-Step Mode (簡易模式 — Default First-Time View) -->
+    <section id="simpleWorkspace" class="simple-workspace" aria-label="簡易模式">
+      <div class="simple-stepper">
+        <div id="simpleStep1Pill" class="simple-step-pill active">
+          <span class="simple-step-num">1</span>
+          <div>
+            <div class="simple-step-label">放入影片</div>
+            <div class="simple-step-sub">拖拉或選擇 MP4 / MOV</div>
+          </div>
+        </div>
+        <div id="simpleStep2Pill" class="simple-step-pill">
+          <span class="simple-step-num">2</span>
+          <div>
+            <div class="simple-step-label">一鍵生成字幕</div>
+            <div class="simple-step-sub">選廣東話或英文，自動校對</div>
+          </div>
+        </div>
+        <div id="simpleStep3Pill" class="simple-step-pill">
+          <span class="simple-step-num">3</span>
+          <div>
+            <div class="simple-step-label">揀樣式並下載</div>
+            <div class="simple-step-sub">零浮水印匯出 MP4 / SRT</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="simple-grid">
+        <!-- Left Column: Steps 1, 2 & 3 Controls -->
+        <div class="simple-col">
+          <!-- Step 1: Upload Video -->
+          <div class="simple-card">
+            <div class="simple-card-head">
+              <h2 class="simple-card-title"><span class="simple-num-badge">1</span> 放入你條影片</h2>
+              <button id="btnSimpleUploadAnother" type="button" class="btn btn-ghost btn-xs hidden">+ 換另一條片</button>
+            </div>
+
+            <div id="simpleDropZone" class="simple-dropzone" tabindex="0" role="button" aria-label="點擊或拖拉影片到此處">
+              <div class="simple-dropzone-icon">🎬</div>
+              <div class="simple-dropzone-title">點擊選擇，或直接拖拉影片到呢度</div>
+              <div class="simple-dropzone-hint">支援 iPhone MOV / MP4 / 音訊檔 · 100% 離線不離機</div>
+            </div>
+
+            <div id="simpleVideoSummary" class="simple-video-summary hidden">
+              <div class="simple-video-info">
+                <div id="simpleVideoName" class="simple-video-name">—</div>
+                <div id="simpleVideoMeta" class="simple-video-meta">—</div>
+              </div>
+              <div class="simple-video-actions">
+                <button id="btnSimpleReUpload" type="button" class="btn btn-secondary btn-xs">+ 上傳新片</button>
+              </div>
+            </div>
+
+            <div id="simpleProjectSwitchRow" class="simple-project-switcher hidden">
+              <label for="simpleProjectSelect">已上傳影片：</label>
+              <select id="simpleProjectSelect" class="select-sm"></select>
+            </div>
+          </div>
+
+          <!-- Step 2: Language & One-Click Transcribe -->
+          <div class="simple-card">
+            <div class="simple-card-head">
+              <h2 class="simple-card-title"><span class="simple-num-badge">2</span> 揀語言並生成字幕</h2>
+            </div>
+
+            <div class="simple-field-group">
+              <span class="simple-field-label">條片講咩話？</span>
+              <div class="simple-choice-row">
+                <button type="button" class="simple-choice-btn active" data-simple-lang="yue">🇭🇰 香港廣東話</button>
+                <button type="button" class="simple-choice-btn" data-simple-lang="en">🇬🇧 英文 (English)</button>
+              </div>
+            </div>
+
+            <div class="simple-field-group">
+              <span class="simple-field-label">想要邊種字幕？</span>
+              <div class="simple-choice-row">
+                <button type="button" class="simple-choice-btn active" data-simple-style="spoken">廣東話口語</button>
+                <button type="button" class="simple-choice-btn" data-simple-style="written">港式書面語</button>
+                <button type="button" class="simple-choice-btn" data-simple-style="spoken_en">粵英雙語</button>
+                <button type="button" class="simple-choice-btn" data-simple-style="english">純英文字幕</button>
+                <button type="button" class="simple-choice-btn simple-choice-btn-wide" data-simple-style="pure_written">📝 純中文書面語（港台通用・無中英夾雜）</button>
+              </div>
+            </div>
+
+            <details class="simple-script-details">
+              <summary>📄 有預先寫好嘅稿？（選填，貼入嚟幫 AI 專有名詞零錯字）</summary>
+              <textarea id="simpleRefScript" placeholder="可貼上公司名、產品名或提詞器原稿，臨時脫稿亦無問題..."></textarea>
+            </details>
+
+            <button id="btnSimpleQuickTranslate" type="button" class="btn btn-secondary simple-translate-btn hidden">
+              🌐 直接將現有字幕翻譯成英文（免重新辨識）
+            </button>
+
+            <button id="btnSimpleTranscribe" type="button" class="btn btn-primary simple-cta-btn" disabled>
+              ✨ 一鍵生成字幕
+            </button>
+
+            <div id="simpleProgressBox" class="simple-progress-box hidden">
+              <div class="simple-progress-top">
+                <span id="simpleProgressMsg">處理中...</span>
+                <span id="simpleProgressPct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="simpleProgressFill" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div id="simpleModelDownloadBox" class="simple-model-dl-box hidden">
+              <div class="simple-model-dl-head">
+                <span id="simpleModelDlTitle" class="simple-model-dl-title">⬇ 正在下載本機 AI 模型</span>
+                <span id="simpleModelDlPct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="simpleModelDlFill" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <div id="simpleModelDlMeta" class="simple-model-dl-meta mono"></div>
+              <div id="simpleModelDlMsg" class="simple-model-dl-msg"></div>
+              <div id="simpleModelDlActions" class="simple-model-dl-actions"></div>
+            </div>
+
+            <div class="simple-offline-note">
+              🤖 預設啟用<strong>雙 AI 模型</strong>（先辨識語音，再由第二個本地 AI 語境捉錯字）· 🔒 100% 離線永久免費零浮水印，首次使用會自動下載模型（只需一次）。
+            </div>
+          </div>
+
+          <!-- Step 3: Pick Look & Download -->
+          <div class="simple-card">
+            <div class="simple-card-head">
+              <h2 class="simple-card-title"><span class="simple-num-badge">3</span> 揀樣式並直接下載</h2>
+            </div>
+
+            <div class="simple-field-group">
+              <span class="simple-field-label">一鍵揀字幕風格</span>
+              <div id="simplePresetList" class="simple-presets-grid"></div>
+            </div>
+
+            <div class="simple-size-group">
+              <label class="simple-size-row">
+                <span>字體大小 (<strong id="simpleFontSizeVal">56</strong>)</span>
+                <input id="simpleFontSize" type="range" min="18" max="120" value="56" />
+              </label>
+              <div class="simple-size-presets" role="group" aria-label="快速字體大小">
+                <button type="button" class="simple-size-chip" data-simple-size="sm">細</button>
+                <button type="button" class="simple-size-chip" data-simple-size="md">中</button>
+                <button type="button" class="simple-size-chip" data-simple-size="lg">大</button>
+              </div>
+            </div>
+
+            <div id="simpleDownloadReady" class="simple-download-ready hidden">
+              <span class="simple-download-ready-text">✅ 字幕影片已經準備好！</span>
+              <a id="simpleDownloadLink" class="btn btn-primary btn-sm" href="#" download>⬇ 立即下載 MP4</a>
+            </div>
+
+            <div class="simple-export-actions">
+              <button id="btnSimpleBurn" type="button" class="btn btn-primary simple-cta-btn" disabled>
+                🎬 生成並下載字幕影片 (MP4)
+              </button>
+              <button id="btnSimpleExportSrt" type="button" class="btn btn-secondary btn-sm" disabled>
+                📄 只下載字幕檔 (.SRT)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Clean Live Video Preview + Easy Click-to-Edit Subtitles -->
+        <div class="simple-col">
+          <div class="simple-card simple-preview-card">
+            <div class="simple-card-head">
+              <h2 class="simple-card-title">即時預覽與修改錯字</h2>
+              <div class="simple-preview-head-meta">
+                <span id="simplePortraitBadge" class="simple-portrait-badge hidden">📱 9:16 豎屏自動適配</span>
+                <span id="simpleSaveHint" class="save-state"></span>
+              </div>
+            </div>
+
+            <div id="simplePlayerBox" class="simple-player-box">
+              <video id="simpleVideo" class="simple-video-el" playsinline preload="metadata"></video>
+              <audio id="simpleAudio" preload="auto"></audio>
+              <div id="simpleEmptyPreview" class="empty-hint">放入影片後就會喺呢度顯示即時畫面預覽</div>
+              <div id="simpleSubtitleStage" class="simple-subtitle-stage">
+                <div id="simpleSubtitleOverlay" class="simple-subtitle-overlay hidden">
+                  <div id="simpleOvPrimary" class="simple-ov-primary"></div>
+                  <div id="simpleOvSecondary" class="simple-ov-secondary hidden"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="simple-seek-wrap">
+              <input
+                id="simpleSeekBar"
+                class="simple-seek-bar"
+                type="range"
+                min="0"
+                max="1000"
+                step="1"
+                value="0"
+                aria-label="拖拉調整影片時間位置"
+                title="拖拉或點擊快速跳轉影片時間位置"
+                disabled
+              />
+            </div>
+
+            <div class="simple-player-bar">
+              <div class="simple-player-controls-left">
+                <button id="btnSimplePlayPause" type="button" class="btn btn-secondary btn-sm" disabled>▶ 播放預覽</button>
+                <button id="btnSimpleStepBack" type="button" class="btn btn-ghost btn-xs" title="後退 2 秒" disabled>-2s</button>
+                <button id="btnSimpleStepFwd" type="button" class="btn btn-ghost btn-xs" title="前進 2 秒" disabled>+2s</button>
+              </div>
+              <span id="simpleTimeDisplay" class="time-display mono">00:00.00 / 00:00.00</span>
+            </div>
+
+            <div id="simpleCueList" class="simple-cue-list">
+              <div class="empty-hint">完成第 2 步「一鍵生成字幕」後，所有對白會列喺呢度，邊句有錯字直接撳入去改就得！</div>
+            </div>
+
+            <div class="simple-pro-banner">
+              <span>想微調波形時間軸、加額外標題／水印、卡拉 OK 特效或對譯 15 種語言？</span>
+              <button id="btnSimpleJumpPro" type="button" class="btn btn-ghost btn-xs">切換去 🎛️ 進階模式 →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Modal: Custom HK Glossary -->
+  <div id="glossaryModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="glossaryTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="glossaryTitle">香港自訂詞庫與專有名詞修正</h3>
+          <p class="muted">辨識前會自動將提示詞注入粵語模型，辨識後再套用精準替換規則，解決香港地名、人名及中英夾雜錯字。</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-close-modal="glossaryModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="toggle-card">
+          <input id="glossaryUseBuiltin" type="checkbox" checked />
+          <div>
+            <strong>啟用內置香港粵語修正規則 + OpenCC 香港繁體標準化</strong>
+            <div class="muted">自動將簡體字轉為香港繁體（s2hk），修正「佢地→佢哋」「唔系→唔係」「甘樣→咁樣」「咩野→咩嘢」「出租車→的士」等常見錯字。</div>
+          </div>
+        </label>
+
+        <div class="form-section">
+          <label for="glossaryHints"><strong>專有名詞 / 中英夾雜提示詞（以逗號或換行分隔）</strong></label>
+          <p class="muted">呢啲詞會送入 Whisper 模型嘅 Initial Prompt，大幅提升辨識準確度（如香港地名、品牌、YouTuber 名稱、專業術語）。</p>
+          <textarea id="glossaryHints" rows="3" placeholder="例如：中環, 旺角, 尖沙咀, 將軍澳, ViuTV, OpenAI, ChatGPT"></textarea>
+        </div>
+
+        <div class="form-section">
+          <div class="section-head">
+            <strong>精準詞彙替換規則（原文 → 修正後）</strong>
+            <div class="section-head-actions">
+              <button id="btnImportGlossary" class="btn btn-ghost btn-xs">匯入 JSON</button>
+              <button id="btnExportGlossary" class="btn btn-ghost btn-xs">匯出 JSON</button>
+              <button id="btnAddGlossaryRule" class="btn btn-secondary btn-xs">+ 新增規則</button>
+              <input id="glossaryFileInput" type="file" accept=".json" hidden />
+            </div>
+          </div>
+          <div id="glossaryRulesList" class="glossary-rules-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="glossaryModal">取消</button>
+        <button id="btnSaveGlossary" class="btn btn-primary">儲存詞庫設定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Models & App Settings -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="settingsTitle">本機模型管理與預設設定</h3>
+          <p class="muted">所有語音辨識同 AI 轉換模型均於你部 Mac (Apple Silicon MLX) 本機執行，下載一次後即可完全離線使用。</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-close-modal="settingsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="modelStorageCard" class="model-storage-card">
+          <div class="model-storage-info">
+            <div class="model-storage-title">💾 本機 AI 模型儲存空間管理</div>
+            <div id="modelStorageSummary" class="model-storage-summary">正在計算本機模型佔用空間...</div>
+            <div id="modelStoragePath" class="model-storage-path mono"></div>
+          </div>
+          <button id="btnClearAllModels" type="button" class="btn btn-danger-ghost btn-xs" disabled>🗑 清空全部模型</button>
+        </div>
+
+        <div class="form-section">
+          <strong>廣東話及英文語音辨識模型 (Qwen3-ASR / MLX Whisper)</strong>
+          <div id="asrModelCards" class="model-cards"></div>
+        </div>
+
+        <div class="form-section">
+          <strong>詞級時間對齊模型 (Qwen3-ForcedAligner · 配合 Qwen3-ASR 自動使用)</strong>
+          <div id="alignerModelCards" class="model-cards"></div>
+        </div>
+
+        <div class="form-section">
+          <strong>本機文字校對與翻譯 AI 模型 (MLX LM)</strong>
+          <div id="llmModelCards" class="model-cards"></div>
+        </div>
+
+        <div class="form-section settings-grid">
+          <label class="field">
+            <span>每行最大字數（香港字幕慣例 16–20 字）</span>
+            <input id="settingMaxChars" type="number" min="8" max="40" value="18" />
+          </label>
+          <label class="field">
+            <span>預設原聲語言</span>
+            <select id="settingSourceLang">
+              <option value="yue">香港廣東話 (粵語)</option>
+              <option value="en">英文 (English)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>預設生成風格</span>
+            <select id="settingDefaultStyle">
+              <option value="both">口語 + 港式書面語</option>
+              <option value="pure_written">純中文書面語（港台通用・無中英夾雜）</option>
+              <option value="spoken_en">口語 + 英文（中英雙語）</option>
+              <option value="written_en">書面語 + 英文（中英雙語）</option>
+              <option value="spoken">廣東話口語（粵文）</option>
+              <option value="written">港式書面語</option>
+              <option value="english">英文字幕 (English)</option>
+              <option value="all">三語全生成</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>自動文字校對（辨識後修錯字）</span>
+            <select id="settingProofread">
+              <option value="local_llm" selected>啟用 · 本機 AI 語境 (雙模型推薦)</option>
+              <option value="rules">啟用 · 規則快速校對（即時免模型）</option>
+              <option value="off">關閉</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>預設轉換引擎</span>
+            <select id="settingDefaultEngine">
+              <option value="rules">即時粵文詞庫規則</option>
+              <option value="local_llm">本機 AI 模型 (MLX LLM)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Hugging Face 模型下載節點</span>
+            <select id="settingHfEndpoint">
+              <option value="">官方主站 (huggingface.co)</option>
+              <option value="https://hf-mirror.com">鏡像加速站 (hf-mirror.com)</option>
+            </select>
+          </label>
+          <label class="toggle-inline-box">
+            <input id="settingStripPunct" type="checkbox" checked />
+            <span>套用港式字幕習慣（移除句尾逗號及句號，保留問號感嘆號）</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="settingsModal">關閉</button>
+        <button id="btnSaveSettings" class="btn btn-primary">儲存設定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

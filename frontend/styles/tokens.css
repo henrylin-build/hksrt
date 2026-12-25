@@ -1,0 +1,27 @@
+/* HKSRT · Design Tokens */
+
+:root {
+  --bg-canvas: #0b0d12;
+  --bg-panel: #121620;
+  --bg-card: #191f2e;
+  --bg-card-hover: #21283b;
+  --bg-input: #0e1119;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #f59e0b;
+  --accent-hover: #fbbf24;
+  --accent-soft: rgba(245, 158, 11, 0.14);
+  --jade: #10b981;
+  --jade-soft: rgba(16, 185, 129, 0.14);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --blue: #38bdf8;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --font-sans: "PingFang HK", "SF Pro Text", "Hiragino Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}

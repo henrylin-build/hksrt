@@ -1,0 +1,112 @@
+/* HKSRT · Dark Studio Design System Entrypoint (Zero Build Step) */
+
+@import url("./styles/tokens.css");
+@import url("./styles/base.css");
+@import url("./styles/layout.css");
+@import url("./styles/player.css");
+@import url("./styles/editor.css");
+@import url("./styles/modals.css");
+@import url("./styles/simple.css");
+
+/* Responsive Overrides */
+@media (max-width: 1320px) {
+  .brand-tagline {
+    display: none;
+  }
+
+  .workspace {
+    grid-template-columns: 240px minmax(350px, 1.1fr) minmax(310px, 1fr);
+  }
+
+  .hardsub-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Compact-height laptop screens (e.g. 13"/14" MacBook Air 1280x720 - 1440x820) */
+@media (max-height: 820px) and (min-width: 1081px) {
+  .queue-panel,
+  .editor-panel {
+    overflow-y: auto;
+  }
+
+  .queue-panel .dropzone {
+    padding: 10px 8px;
+    margin: 8px 8px 6px;
+  }
+
+  .queue-panel .batch-options {
+    padding: 0 8px 8px;
+    gap: 4px;
+  }
+
+  .queue-panel .project-list {
+    flex: 1 0 110px;
+    min-height: 110px;
+  }
+
+  .queue-panel .burn-queue-section {
+    flex: 0 0 auto;
+    min-height: 130px;
+    max-height: 240px;
+  }
+}
+
+/* Split-screen / tablet / narrow laptop widths: never clip right panels */
+@media (max-width: 1080px) {
+  .app-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .simple-workspace {
+    overflow: visible;
+  }
+
+  .workspace {
+    grid-template-columns: 245px minmax(0, 1fr);
+    overflow: visible;
+    align-items: start;
+  }
+
+  .workspace .queue-panel {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .workspace .stage-panel {
+    min-height: 520px;
+    overflow: visible;
+  }
+
+  .workspace .active-stage {
+    height: auto;
+    overflow: visible;
+  }
+
+  .workspace .editor-panel {
+    grid-column: 1 / -1;
+    min-height: 480px;
+    max-height: 75vh;
+  }
+}
+
+@media (max-width: 860px) {
+  .brand-sub {
+    display: none;
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .workspace .editor-panel {
+    grid-column: auto;
+    max-height: none;
+  }
+
+  .panel {
+    min-height: 360px;
+  }
+}

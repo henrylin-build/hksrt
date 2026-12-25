@@ -1,0 +1,1301 @@
+/* HKSRT · Ultra-Simple 3-Step Mode Controller (簡易模式 / 傻瓜模式) */
+
+import {
+  $,
+  formatDurationShort,
+  formatFps,
+  formatTime,
+  state,
+  toast,
+} from "./state.js";
+import { emit, on } from "./bus.js";
+import {
+  buildTextOutlineShadow,
+  computeActiveWordIndex,
+  findActiveCueAt,
+  renderStyledPrimaryHtml,
+  resolveCueLines,
+} from "./cueUtils.js";
+import { getBurnOptionsFromUI, scheduleSaveBurnOptions, syncFontForStyle } from "./burnOptions.js";
+import { applyStylePreset, isPresetMatchingUI } from "./stylePresets.js";
+import { flushSaveCues, scheduleSaveCues, triggerConversion, triggerPureWrittenTranslate } from "./cueActions.js";
+import { startBurnIn } from "./burnQueue.js";
+import {
+  createHistorySnapshot,
+  pushUndoSnapshot,
+  recordSliderBurst,
+  recordTypingBurst,
+  resetEditBursts,
+} from "./history.js";
+
+const UI_MODE_STORAGE_KEY = "hksrt_ui_mode";
+const BUSY_STATUSES = new Set([
+  "queued",
+  "extracting",
+  "transcribing",
+  "postprocessing",
+  "proofreading",
+  "converting",
+]);
+
+let currentMode = "simple";
+let simpleUseSeparateAudio = false;
+let loadedMediaProjectId = null;
+let simpleBurning = false;
+let simpleCueJobRunning = false;
+let lastSimpleAudioSyncMs = 0;
+let isSeekingSimple = false;
+let simpleStageRect = { left: 0, top: 0, width: 0, height: 0, isPortrait: false };
+
+const SIMPLE_SIZE_PRESETS = {
+  portrait: { sm: 32, md: 44, lg: 56 },
+  landscape: { sm: 42, md: 56, lg: 72 },
+};
+const PORTRAIT_MAX_CHARS_PER_LINE = 12;
+
+function getActiveVideoDims() {
+  const video = $("simpleVideo");
+  const mi = state.activeProject?.media_info;
+  const sameLoadedVideo = loadedMediaProjectId && loadedMediaProjectId === state.activeProjectId;
+  const vw = mi?.width || (sameLoadedVideo ? video?.videoWidth : 0) || 0;
+  const vh = mi?.height || (sameLoadedVideo ? video?.videoHeight : 0) || 0;
+  return { vw, vh, hasVideo: mi?.has_video !== false && vw > 0 && vh > 0 };
+}
+
+function isActiveProjectPortrait() {
+  const { vw, vh, hasVideo } = getActiveVideoDims();
+  return hasVideo && vw < vh;
+}
+
+export function layoutSimpleSubtitleStage() {
+  const box = $("simplePlayerBox");
+  const stage = $("simpleSubtitleStage");
+  if (!box || !stage) return;
+
+  const { vw, vh, hasVideo } = getActiveVideoDims();
+  const isPortrait = hasVideo && vw < vh;
+  box.classList.toggle("is-portrait", isPortrait);
+  $("simplePortraitBadge")?.classList.toggle("hidden", !isPortrait);
+
+  const wrapW = box.clientWidth;
+  const wrapH = box.clientHeight;
+  if (!wrapW || !wrapH) return;
+
+  let dispW = wrapW;
+  let dispH = wrapH;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (hasVideo) {
+    const vidRatio = vw / vh;
+    const wrapRatio = wrapW / wrapH;
+    if (vidRatio > wrapRatio) {
+      dispW = wrapW;
+      dispH = wrapW / vidRatio;
+      offsetX = 0;
+      offsetY = (wrapH - dispH) / 2;
+    } else {
+      dispH = wrapH;
+      dispW = wrapH * vidRatio;
+      offsetX = (wrapW - dispW) / 2;
+      offsetY = 0;
+    }
+  }
+
+  simpleStageRect = { left: offsetX, top: offsetY, width: dispW, height: dispH, isPortrait };
+  stage.style.left = `${offsetX}px`;
+  stage.style.top = `${offsetY}px`;
+  stage.style.width = `${dispW}px`;
+  stage.style.height = `${dispH}px`;
+}
+
+function getSimpleQuickTranslateSpec(proj) {
+  const cues = proj?.cues || [];
+  if (!cues.length) return null;
+  const hasSpoken = cues.some((c) => (c.spoken_text || "").trim().length > 0);
+  const hasWritten = cues.some((c) => (c.written_text || "").trim().length > 0);
+  const hasEn = cues.some((c) => (c.english_text || "").trim().length > 0);
+  const hasTranslated = cues.some((c) => (c.translated_text || "").trim().length > 0);
+  const hasZh = hasSpoken || hasWritten;
+  const style = state.activeStyle;
+
+  if (style === "translated") {
+    return {
+      direction: "pure_written",
+      label: hasTranslated
+        ? "📝 用最新字幕重新轉成純中文書面語（港台通用・無英文）"
+        : "📝 直接將現有字幕轉成純中文書面語（港台通用・無英文，免重新辨識）",
+      hint: "💡 目前未有純中文書面語 — 唔使重新辨識條片，直接用現有字幕自動轉成港台通用純繁體書面語（英文會自動翻成中文）！",
+      shortBtn: "📝 立即轉純中文書面語",
+    };
+  }
+  if (style === "written" && !hasWritten && hasSpoken) {
+    return {
+      direction: "spoken_to_written",
+      label: "✨ 直接由現有口語轉書面語（免重新辨識）",
+      hint: "💡 目前未有港式書面語 — 唔使重新辨識條片，直接用現有粵語口語一鍵轉換就得！",
+      shortBtn: "✨ 立即轉書面語",
+    };
+  }
+  if ((style === "spoken" || style === "spoken_en") && !hasSpoken && hasEn) {
+    return {
+      direction: "english_to_spoken",
+      label: "🌐 直接將現有英文翻譯成廣東話（免重新辨識）",
+      hint: "💡 目前未有廣東話口語 — 唔使重新辨識條片，直接用現有英文字幕翻譯就得！",
+      shortBtn: "🌐 立即英譯粵語",
+    };
+  }
+  if (style === "written" && !hasWritten && hasEn) {
+    return {
+      direction: "english_to_written",
+      label: "🌐 直接將現有英文翻譯成港式書面語（免重新辨識）",
+      hint: "💡 目前未有港式書面語 — 唔使重新辨識條片，直接用現有英文字幕翻譯就得！",
+      shortBtn: "🌐 立即英譯書面語",
+    };
+  }
+  if (hasZh && !hasEn) {
+    return {
+      direction: "to_english",
+      label: "🌐 直接將現有字幕翻譯成英文（免重新辨識）",
+      hint: "💡 目前未有英文字幕 — 唔使重新辨識條片，直接用現有廣東話字幕翻譯就得！",
+      shortBtn: "🌐 立即翻譯成英文",
+    };
+  }
+  if (hasZh && hasEn && (style === "english" || style === "spoken_en" || style === "written_en")) {
+    return {
+      direction: "to_english",
+      label: "🌐 用最新粵語字幕重新翻譯英文（免重新辨識）",
+      hint: "",
+      shortBtn: "",
+    };
+  }
+  return null;
+}
+
+function syncSimpleQuickTranslateBtn(proj, isBusy) {
+  const btn = $("btnSimpleQuickTranslate");
+  if (!btn) return;
+  const spec = getSimpleQuickTranslateSpec(proj);
+  if (!spec) {
+    btn.classList.add("hidden");
+    btn.dataset.direction = "";
+    return;
+  }
+  btn.classList.remove("hidden");
+  btn.dataset.direction = spec.direction;
+  btn.disabled = isBusy || simpleCueJobRunning;
+  btn.textContent = simpleCueJobRunning ? "⏳ 正在用本地 AI 直接翻譯現有字幕..." : spec.label;
+}
+export function getUiMode() {
+  return currentMode;
+}
+
+export function setSimpleCueJobRunning(isRunning) {
+  simpleCueJobRunning = Boolean(isRunning);
+  const proj = state.activeProject;
+  const isBusy = Boolean(proj && BUSY_STATUSES.has(proj.status));
+  syncSimpleQuickTranslateBtn(proj, isBusy);
+  renderSimpleModelDownloadBox();
+}
+
+export function setSimpleBurningState(isBurning) {
+  simpleBurning = Boolean(isBurning);
+  const burnBtn = $("btnSimpleBurn");
+  if (!burnBtn) return;
+  const proj = state.activeProject;
+  const canBurn = Boolean(proj?.media_info?.has_video && proj?.cues?.length);
+  burnBtn.disabled = simpleBurning || !canBurn;
+  burnBtn.textContent = simpleBurning
+    ? "⏳ 正在燒錄字幕影片 (MP4)..."
+    : "🎬 生成並下載字幕影片 (MP4)";
+}
+
+export function toggleSimplePlayback() {
+  const video = $("simpleVideo");
+  const audio = $("simpleAudio");
+  if (!video || !state.activeProject) return;
+  if (video.paused) {
+    if (simpleUseSeparateAudio && audio?.src) {
+      try {
+        audio.currentTime = video.currentTime || 0;
+      } catch (_) {}
+      audio.play().catch(() => {});
+    }
+    video.play().catch(() => {});
+  } else {
+    video.pause();
+    if (simpleUseSeparateAudio) audio?.pause();
+  }
+}
+
+function pauseAllPlayers() {
+  for (const id of ["videoPlayer", "audioTrack", "simpleVideo", "simpleAudio"]) {
+    const el = $(id);
+    if (el && !el.paused) {
+      try {
+        el.pause();
+      } catch (_) {}
+    }
+  }
+}
+
+export function setUiMode(mode, { persist = true } = {}) {
+  const next = mode === "simple" ? "simple" : "pro";
+  const changed = next !== currentMode;
+  currentMode = next;
+
+  if (changed) pauseAllPlayers();
+
+  $("proWorkspace")?.classList.toggle("hidden", next === "simple");
+  $("simpleWorkspace")?.classList.toggle("hidden", next !== "simple");
+  $("btnModeSimple")?.classList.toggle("active", next === "simple");
+  $("btnModePro")?.classList.toggle("active", next === "pro");
+
+  if (persist) {
+    try {
+      localStorage.setItem(UI_MODE_STORAGE_KEY, next);
+    } catch (_) {}
+  }
+
+  if (next === "simple") {
+    syncSimpleModeUI({ forceReloadMedia: true });
+  } else {
+    emit("style:sync-buttons");
+    emit("cues:render");
+    emit("stage:layout");
+    emit("waveform:draw");
+    emit("overlay:update", { immediateExact: true });
+  }
+}
+
+function getSimpleDuration() {
+  const video = $("simpleVideo");
+  const mediaDur = Number(state.activeProject?.media_info?.duration || 0);
+  const videoDur = video && Number.isFinite(video.duration) ? video.duration : 0;
+  return Math.max(mediaDur, videoDur, 0);
+}
+
+function syncSimpleSeekBar(timeOverride = null) {
+  const seekBar = $("simpleSeekBar");
+  const video = $("simpleVideo");
+  if (!seekBar || !video) return;
+  const dur = getSimpleDuration();
+  const cur = timeOverride !== null ? timeOverride : (video.currentTime || 0);
+  const ratio = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+  if (!isSeekingSimple || timeOverride !== null) {
+    seekBar.value = String(Math.round(ratio * 1000));
+  }
+  seekBar.style.setProperty("--seek-pct", `${(ratio * 100).toFixed(2)}%`);
+  if ($("simpleTimeDisplay")) {
+    $("simpleTimeDisplay").textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+  }
+}
+
+function loadSimpleMedia(proj, { force = false } = {}) {
+  const video = $("simpleVideo");
+  const audio = $("simpleAudio");
+  const emptyEl = $("simpleEmptyPreview");
+  const playBtn = $("btnSimplePlayPause");
+  const backBtn = $("btnSimpleStepBack");
+  const fwdBtn = $("btnSimpleStepFwd");
+  const seekBar = $("simpleSeekBar");
+  if (!video || !audio) return;
+
+  if (!proj) {
+    loadedMediaProjectId = null;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    emptyEl?.classList.remove("hidden");
+    video.classList.add("hidden");
+    if (playBtn) {
+      playBtn.disabled = true;
+      playBtn.textContent = "▶ 播放預覽";
+    }
+    if (backBtn) backBtn.disabled = true;
+    if (fwdBtn) fwdBtn.disabled = true;
+    if (seekBar) seekBar.disabled = true;
+    syncSimpleSeekBar(0);
+    return;
+  }
+
+  emptyEl?.classList.add("hidden");
+  video.classList.remove("hidden");
+  if (playBtn) playBtn.disabled = false;
+  if (backBtn) backBtn.disabled = false;
+  if (fwdBtn) fwdBtn.disabled = false;
+  if (seekBar) seekBar.disabled = false;
+
+  if (!force && loadedMediaProjectId === proj.id && video.src) {
+    if (playBtn) playBtn.textContent = video.paused ? "▶ 播放預覽" : "⏸ 暫停";
+    syncSimpleSeekBar();
+    return;
+  }
+  loadedMediaProjectId = proj.id;
+
+  const mi = proj.media_info || {};
+  const mediaUrl = mi.has_video ? `/api/projects/${proj.id}/media` : `/api/projects/${proj.id}/audio`;
+  const audioUrl = `/api/projects/${proj.id}/audio`;
+  simpleUseSeparateAudio = Boolean(mi.has_video && mi.has_audio);
+
+  video.src = mediaUrl;
+  video.load();
+  if (playBtn) playBtn.textContent = "▶ 播放預覽";
+  if (simpleUseSeparateAudio) {
+    video.muted = true;
+    audio.src = audioUrl;
+    audio.load();
+  } else {
+    video.muted = false;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+  }
+  syncSimpleSeekBar(0);
+  updateSimpleSubtitleOverlay();
+}
+
+function getSimpleStyleValue() {
+  if (["spoken", "written", "spoken_en", "english"].includes(state.activeStyle)) {
+    return state.activeStyle;
+  }
+  if (state.activeStyle === "translated") {
+    return "pure_written";
+  }
+  return "";
+}
+
+function syncSimpleChoices() {
+  const lang = $("quickSourceLang")?.value || state.activeProject?.source_language || "yue";
+  document.querySelectorAll("[data-simple-lang]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.simpleLang === lang);
+  });
+
+  const activeSimpleStyle = getSimpleStyleValue();
+  document.querySelectorAll("[data-simple-style]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.simpleStyle === activeSimpleStyle);
+  });
+}
+
+export function renderSimplePresets() {
+  const wrap = $("simplePresetList");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  (state.stylePresets || []).forEach((preset) => {
+    const opt = preset.options || {};
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `simple-preset-btn ${isPresetMatchingUI(preset) ? "active" : ""}`;
+    const swatch = document.createElement("span");
+    swatch.className = "preset-swatch";
+    swatch.style.background = opt.text_color || "#FFFFFF";
+    const label = document.createElement("span");
+    label.textContent = preset.name;
+    btn.appendChild(swatch);
+    btn.appendChild(label);
+    btn.addEventListener("click", () => {
+      applyStylePreset(preset);
+      syncSimpleChoices();
+      syncSimpleFontSlider();
+      renderSimplePresets();
+      renderSimpleCueList();
+      updateSimpleSubtitleOverlay();
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+function syncSimpleFontSlider() {
+  const burnSlider = $("burnFontSize");
+  const simpleSlider = $("simpleFontSize");
+  const valEl = $("simpleFontSizeVal");
+  if (!burnSlider || !simpleSlider) return;
+  const curVal = Number(burnSlider.value) || 56;
+  simpleSlider.value = String(curVal);
+  if (valEl) valEl.textContent = String(curVal);
+  const presetMap = isActiveProjectPortrait()
+    ? SIMPLE_SIZE_PRESETS.portrait
+    : SIMPLE_SIZE_PRESETS.landscape;
+  document.querySelectorAll("[data-simple-size]").forEach((btn) => {
+    const key = btn.dataset.simpleSize;
+    const target = presetMap[key];
+    btn.classList.toggle("active", target === curVal);
+    if (target) {
+      const labelMap = { sm: "細", md: "中", lg: "大" };
+      btn.textContent = `${labelMap[key] || key} (${target})`;
+    }
+  });
+}
+
+export function updateSimpleSubtitleOverlay() {
+  const box = $("simpleSubtitleOverlay");
+  const pEl = $("simpleOvPrimary");
+  const sEl = $("simpleOvSecondary");
+  const video = $("simpleVideo");
+  if (!box || !pEl || !sEl || !video) return;
+
+  layoutSimpleSubtitleStage();
+
+  const proj = state.activeProject;
+  const cues = proj?.cues || [];
+  if (!proj || !cues.length) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  const cur = video.currentTime || 0;
+  let cue = findActiveCueAt(cues, cur);
+  if (!cue && video.paused && cur < 0.05) {
+    // Show the first cue as a helpful live style preview when paused at 00:00
+    cue = cues[0];
+  }
+
+  if (!cue) {
+    box.classList.add("hidden");
+    document.querySelectorAll("#simpleCueList .simple-cue-row.active").forEach((row) => {
+      row.classList.remove("active");
+    });
+    return;
+  }
+
+  const { primary, secondary } = resolveCueLines(cue, state.activeStyle, proj.source_language || "yue");
+  if (!primary && !secondary) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  const opts = getBurnOptionsFromUI();
+  const dispW = simpleStageRect.width || video.clientWidth || 320;
+  const dispH = simpleStageRect.height || video.clientHeight || 180;
+  // Exact same shorter-side scaling as backend/renderer.py and Pro Mode overlay.js
+  const scale = Math.min(dispW, dispH) / 1080.0;
+  const pSize = Math.max(8, (opts.font_size || 56) * scale);
+  const sSize = Math.max(7, pSize * 0.82);
+  const padX = Math.max(4, pSize * 0.42);
+  const padY = Math.max(2, pSize * 0.24);
+  const lineGap = Math.max(2, pSize * 0.24);
+  const radius = Math.max(3, pSize * 0.24);
+  const maxWidthRatio = Math.max(0.35, Math.min(0.94, opts.max_width_ratio ?? 0.88));
+
+  box.style.left = `${(opts.pos_x * 100).toFixed(2)}%`;
+  box.style.top = `${(opts.pos_y * 100).toFixed(2)}%`;
+  box.style.maxWidth = `${Math.round(maxWidthRatio * 100)}%`;
+  box.style.padding = `${padY.toFixed(1)}px ${padX.toFixed(1)}px`;
+  box.style.gap = `${lineGap.toFixed(1)}px`;
+  box.style.borderRadius = `${radius.toFixed(1)}px`;
+  box.style.background = opts.bg_enabled
+    ? `rgba(0, 0, 0, ${(opts.bg_opacity ?? 0.58).toFixed(2)})`
+    : "transparent";
+
+  const strokePx = opts.stroke_width > 0 ? opts.stroke_width * scale : 0;
+  const shadowCss =
+    opts.shadow_enabled && opts.shadow_opacity > 0
+      ? `${Math.max(1, Math.round((opts.shadow_offset || 4) * scale))}px ${Math.max(1, Math.round((opts.shadow_offset || 4) * scale))}px ${Math.max(1, Math.round((opts.shadow_blur || 6) * scale))}px rgba(0,0,0,${opts.shadow_opacity.toFixed(2)})`
+      : "none";
+  const combinedTextShadow = buildTextOutlineShadow(strokePx, opts.stroke_color || "#000000", shadowCss);
+  const previewFontFamily =
+    state.activeStyle === "english"
+      ? '"SF Pro Display", "Inter", "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif'
+      : '"PingFang HK", "SF Pro Display", -apple-system, BlinkMacSystemFont, sans-serif';
+
+  const activeWordIdx =
+    opts.karaoke_mode && opts.karaoke_mode !== "off"
+      ? computeActiveWordIndex(cue, primary, cur)
+      : null;
+
+  pEl.style.color = opts.text_color || "#FFFFFF";
+  pEl.style.fontFamily = previewFontFamily;
+  pEl.style.fontSize = `${pSize.toFixed(1)}px`;
+  pEl.style.textShadow = combinedTextShadow;
+  pEl.style.webkitTextStroke = "";
+  pEl.innerHTML = renderStyledPrimaryHtml(primary, cue.highlights || [], activeWordIdx, opts);
+
+  sEl.style.color = opts.secondary_color || "#FDE047";
+  sEl.style.fontFamily = previewFontFamily;
+  sEl.style.fontSize = `${sSize.toFixed(1)}px`;
+  sEl.style.textShadow = combinedTextShadow;
+  sEl.style.webkitTextStroke = "";
+  sEl.textContent = secondary;
+  sEl.classList.toggle("hidden", !secondary);
+  box.classList.remove("hidden");
+
+  // Clamp subtitle box safely inside the actual video rectangle (mirrors backend/renderer.py edge clamping)
+  const edgePad = Math.max(4, Math.round(Math.min(dispW, dispH) * 0.025));
+  const bw = box.offsetWidth;
+  const bh = box.offsetHeight;
+  let cx = dispW * (opts.pos_x ?? 0.5);
+  let cy = dispH * (opts.pos_y ?? 0.86);
+  if (bw > 0) {
+    const minCx = Math.min(dispW / 2, edgePad + bw / 2);
+    const maxCx = Math.max(dispW / 2, dispW - edgePad - bw / 2);
+    cx = Math.max(minCx, Math.min(maxCx, cx));
+  }
+  if (bh > 0) {
+    const minCy = Math.min(dispH / 2, edgePad + bh / 2);
+    const maxCy = Math.max(dispH / 2, dispH - edgePad - bh / 2);
+    cy = Math.max(minCy, Math.min(maxCy, cy));
+  }
+  box.style.left = `${cx.toFixed(1)}px`;
+  box.style.top = `${cy.toFixed(1)}px`;
+
+  // Highlight active row in simple cue list
+  document.querySelectorAll("#simpleCueList .simple-cue-row").forEach((row) => {
+    row.classList.toggle("active", row.dataset.cueId === cue.id);
+  });
+}
+
+export function renderSimpleCueList() {
+  const list = $("simpleCueList");
+  if (!list) return;
+  const proj = state.activeProject;
+  if (!proj) {
+    list.innerHTML = `<div class="empty-hint">放入影片後，字幕會顯示喺呢度。</div>`;
+    return;
+  }
+  const isBusy = BUSY_STATUSES.has(proj.status);
+  if (!proj.cues?.length) {
+    list.innerHTML = `<div class="empty-hint">${
+      isBusy
+        ? "正喺你部 Mac 上面離線辨識同校對字幕，請稍候..."
+        : "完成第 2 步「✨ 一鍵生成字幕」後，所有對白會列喺呢度，邊句有錯字直接撳入去改就得！"
+    }</div>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  const style = state.activeStyle;
+  const fieldSpecs = (() => {
+    if (style === "written") return [{ key: "written_text", placeholder: "港式書面語字幕..." }];
+    if (style === "english") return [{ key: "english_text", placeholder: "English subtitle..." }];
+    if (style === "spoken_en") {
+      return [
+        { key: "spoken_text", placeholder: "廣東話口語..." },
+        { key: "english_text", placeholder: "English..." },
+      ];
+    }
+    if (style === "written_en") {
+      return [
+        { key: "written_text", placeholder: "港式書面語..." },
+        { key: "english_text", placeholder: "English..." },
+      ];
+    }
+    if (style === "bilingual") {
+      return [
+        { key: "spoken_text", placeholder: "廣東話口語..." },
+        { key: "written_text", placeholder: "港式書面語..." },
+      ];
+    }
+    if (style === "translated") return [{ key: "translated_text", placeholder: "譯文字幕..." }];
+    if (style === "source_translated") {
+      return [
+        { key: proj.source_language === "en" ? "english_text" : "spoken_text", placeholder: "原文字幕..." },
+        { key: "translated_text", placeholder: "譯文字幕..." },
+      ];
+    }
+    return [{ key: "spoken_text", placeholder: "香港廣東話字幕..." }];
+  })();
+
+  const missingSpecs = fieldSpecs.filter(
+    ({ key }) => !proj.cues.some((c) => (c[key] || "").trim().length > 0)
+  );
+  if (missingSpecs.length > 0) {
+    const spec = getSimpleQuickTranslateSpec(proj);
+    const hint = document.createElement("div");
+    hint.className = "simple-track-hint";
+    const textSpan = document.createElement("span");
+    textSpan.textContent =
+      spec?.hint ||
+      "💡 目前未有此語言軌道嘅字幕，你可以直接喺左邊第 2 步按「🔄 用最新語言／原稿重新生成字幕」，或直接喺下面輸入。";
+    hint.appendChild(textSpan);
+    if (spec?.direction && spec?.shortBtn) {
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = "btn btn-primary btn-xs";
+      actionBtn.disabled = isBusy || simpleCueJobRunning;
+      actionBtn.textContent = simpleCueJobRunning ? "⏳ 翻譯中..." : spec.shortBtn;
+      actionBtn.addEventListener("click", () => {
+        if (spec.direction === "pure_written") {
+          triggerPureWrittenTranslate();
+        } else {
+          triggerConversion(spec.direction);
+        }
+      });
+      hint.appendChild(actionBtn);
+    }
+    list.appendChild(hint);
+  }
+
+  proj.cues.forEach((cue) => {
+    const row = document.createElement("div");
+    row.className = "simple-cue-row";
+    row.dataset.cueId = cue.id;
+
+    const timeBtn = document.createElement("button");
+    timeBtn.type = "button";
+    timeBtn.className = "simple-cue-time mono";
+    timeBtn.title = "點擊跳轉至此句預覽";
+    timeBtn.textContent = formatTime(cue.start);
+    timeBtn.addEventListener("click", () => {
+      seekSimpleVideo(cue.start, true);
+    });
+    row.appendChild(timeBtn);
+
+    const inputsWrap = document.createElement("div");
+    inputsWrap.className = "simple-cue-inputs";
+    fieldSpecs.forEach(({ key, placeholder }) => {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.placeholder = placeholder;
+      inp.value = cue[key] || "";
+      inp.addEventListener("focus", () => {
+        resetEditBursts();
+        if ($("simpleVideo")?.paused) seekSimpleVideo(cue.start, false);
+      });
+      inp.addEventListener("blur", () => {
+        state.typingBurstActive = false;
+      });
+      inp.addEventListener("input", () => {
+        recordTypingBurst("編輯字幕內容");
+        cue[key] = inp.value;
+        scheduleSaveCues();
+        updateSimpleSubtitleOverlay();
+      });
+      inputsWrap.appendChild(inp);
+    });
+
+    row.appendChild(inputsWrap);
+    list.appendChild(row);
+  });
+}
+
+function seekSimpleVideo(sec, autoplay = false) {
+  const video = $("simpleVideo");
+  const audio = $("simpleAudio");
+  if (!video || !Number.isFinite(sec)) return;
+  const dur = getSimpleDuration();
+  const target = dur > 0 ? Math.max(0, Math.min(dur, sec)) : Math.max(0, sec);
+  video.currentTime = target;
+  if (simpleUseSeparateAudio && audio?.src) {
+    try {
+      audio.currentTime = target;
+    } catch (_) {}
+  }
+  syncSimpleSeekBar(target);
+  updateSimpleSubtitleOverlay();
+  if (autoplay) {
+    if (simpleUseSeparateAudio && audio?.src) audio.play().catch(() => {});
+    video.play().catch(() => {});
+  }
+}
+
+export function renderSimpleModelDownloadBox() {
+  const box = $("simpleModelDownloadBox");
+  if (!box) return;
+  const entries = Object.values(state.modelDownloads || {}).filter(
+    (d) => d && (d.status === "downloading" || d.status === "paused" || d.status === "failed")
+  );
+  // Prefer actively downloading model, then failed, then paused
+  const active =
+    entries.find((d) => d.status === "downloading") ||
+    entries.find((d) => d.status === "failed") ||
+    entries.find((d) => d.status === "paused");
+
+  if (!active) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  const pct = Math.max(0, Math.min(100, Math.round((active.progress || 0) * 100)));
+  const titleEl = $("simpleModelDlTitle");
+  const pctEl = $("simpleModelDlPct");
+  const fillEl = $("simpleModelDlFill");
+  const metaEl = $("simpleModelDlMeta");
+  const msgEl = $("simpleModelDlMsg");
+  const actionsEl = $("simpleModelDlActions");
+
+  box.classList.remove("hidden");
+  box.classList.toggle("is-paused", active.status === "paused");
+  box.classList.toggle("is-failed", active.status === "failed");
+
+  const label = active.name || active.repo_id;
+  if (titleEl) {
+    if (active.status === "downloading") titleEl.textContent = `⬇ 正在下載模型：${label}`;
+    else if (active.status === "paused") titleEl.textContent = `⏸ 模型下載已暫停：${label}`;
+    else titleEl.textContent = `⚠️ 模型下載中斷：${label}`;
+  }
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  if (fillEl) {
+    fillEl.style.width = `${pct}%`;
+    fillEl.classList.toggle("is-paused", active.status === "paused");
+    fillEl.classList.toggle("is-failed", active.status === "failed");
+  }
+  if (metaEl) {
+    const parts = [];
+    if (active.downloaded_str && active.total_str) {
+      parts.push(`${active.downloaded_str} / ${active.total_str}`);
+    } else if (active.downloaded_str && active.downloaded_bytes > 0) {
+      parts.push(`已保留 ${active.downloaded_str}`);
+    }
+    if (active.speed_str && active.status === "downloading") parts.push(active.speed_str);
+    if (active.eta_str && active.status === "downloading") parts.push(`剩餘約 ${active.eta_str}`);
+    metaEl.textContent = parts.join(" · ");
+  }
+  if (msgEl) {
+    msgEl.textContent = active.message || active.error || "";
+  }
+
+  // Only rebuild action buttons when status or repo_id changes (keeps buttons responsive on 0.25s ticks)
+  const actionKey = `${active.repo_id}:${active.status}`;
+  if (actionsEl && actionsEl.dataset.actionKey !== actionKey) {
+    actionsEl.dataset.actionKey = actionKey;
+    actionsEl.innerHTML = "";
+
+    const makeBtn = (text, cls, handler) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `btn ${cls} btn-xs`;
+      b.textContent = text;
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          await handler();
+        } finally {
+          b.disabled = false;
+        }
+      });
+      return b;
+    };
+
+    if (active.status === "downloading") {
+      actionsEl.appendChild(
+        makeBtn("⏸ 暫停下載", "btn-secondary", async () => {
+          await api(`/api/models/download/pause?repo_id=${encodeURIComponent(active.repo_id)}`, { method: "POST" });
+        })
+      );
+    } else if (active.status === "paused") {
+      actionsEl.appendChild(
+        makeBtn("▶ 繼續斷點續傳", "btn-primary", async () => {
+          await api(`/api/models/download/resume?repo_id=${encodeURIComponent(active.repo_id)}`, { method: "POST" });
+        })
+      );
+      actionsEl.appendChild(
+        makeBtn("關閉提示", "btn-ghost", async () => {
+          await api(`/api/models/download/cancel?repo_id=${encodeURIComponent(active.repo_id)}`, { method: "POST" });
+          delete state.modelDownloads[active.repo_id];
+          renderSimpleModelDownloadBox();
+        })
+      );
+    } else if (active.status === "failed") {
+      actionsEl.appendChild(
+        makeBtn("🔄 重試續傳", "btn-primary", async () => {
+          await api(`/api/models/download/resume?repo_id=${encodeURIComponent(active.repo_id)}`, { method: "POST" });
+        })
+      );
+      actionsEl.appendChild(
+        makeBtn("切換鏡像 / 設定", "btn-ghost", async () => {
+          $("btnOpenSettings")?.click();
+        })
+      );
+    }
+  }
+}
+
+export function updateSimpleProgress(progress, message, { show = true } = {}) {
+  const box = $("simpleProgressBox");
+  if (!box) return;
+  if (!show) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  $("simpleProgressMsg").textContent = message || "處理中...";
+  const pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
+  $("simpleProgressPct").textContent = `${pct}%`;
+  $("simpleProgressFill").style.width = `${pct}%`;
+}
+
+export function showSimpleDownloadReady(projectId, output) {
+  const box = $("simpleDownloadReady");
+  const link = $("simpleDownloadLink");
+  if (!box || !link) return;
+  if (!projectId || !output?.filename) {
+    box.classList.add("hidden");
+    return;
+  }
+  link.href = `/api/projects/${encodeURIComponent(projectId)}/hardsubs/${encodeURIComponent(output.filename)}`;
+  link.download = output.filename;
+  box.classList.remove("hidden");
+}
+
+function syncStepperState(proj) {
+  const s1 = $("simpleStep1Pill");
+  const s2 = $("simpleStep2Pill");
+  const s3 = $("simpleStep3Pill");
+  if (!s1 || !s2 || !s3) return;
+
+  const hasProj = Boolean(proj);
+  const hasCues = Boolean(proj?.cues?.length);
+  const hasOut = Boolean(proj?.hardsub_outputs?.length);
+
+  s1.className = `simple-step-pill ${hasProj ? "done" : "active"}`;
+  s2.className = `simple-step-pill ${hasCues ? "done" : hasProj ? "active" : ""}`;
+  s3.className = `simple-step-pill ${hasOut ? "done" : hasCues ? "active" : ""}`;
+}
+
+export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
+  if (currentMode !== "simple") return;
+
+  const proj = state.activeProject;
+  const projects = state.projects || [];
+  const hasProj = Boolean(proj);
+  const hasCues = Boolean(proj?.cues?.length);
+  const isBusy = Boolean(proj && BUSY_STATUSES.has(proj.status));
+  const mi = proj?.media_info || {};
+
+  syncStepperState(proj);
+
+  // Step 1: Dropzone vs loaded video summary
+  $("simpleDropZone")?.classList.toggle("hidden", hasProj);
+  $("simpleVideoSummary")?.classList.toggle("hidden", !hasProj);
+  $("btnSimpleUploadAnother")?.classList.toggle("hidden", !hasProj);
+
+  if (hasProj) {
+    $("simpleVideoName").textContent = proj.name;
+    const fpsText = mi.has_video && mi.fps ? ` · ${formatFps(mi.fps)}` : "";
+    const resText = mi.has_video && mi.width ? `${mi.width}×${mi.height}${fpsText}` : "純音訊";
+    $("simpleVideoMeta").textContent = `${formatDurationShort(mi.duration)} · ${resText} · ${proj.cues.length} 句字幕`;
+  }
+
+  // Project switcher when > 1 project exists
+  const switchRow = $("simpleProjectSwitchRow");
+  const sel = $("simpleProjectSelect");
+  if (switchRow && sel) {
+    switchRow.classList.toggle("hidden", projects.length <= 1);
+    if (projects.length > 1) {
+      sel.innerHTML = "";
+      projects.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.name} (${p.cue_count || 0} 句)`;
+        sel.appendChild(opt);
+      });
+      if (state.activeProjectId) sel.value = state.activeProjectId;
+    }
+  }
+
+  // Step 2: Choices, ref script, transcribe button & progress
+  syncSimpleChoices();
+  const refInput = $("simpleRefScript");
+  if (refInput && document.activeElement !== refInput) {
+    refInput.value = proj?.reference_script || "";
+  }
+
+  const trBtn = $("btnSimpleTranscribe");
+  if (trBtn) {
+    trBtn.disabled = !hasProj || isBusy || simpleCueJobRunning;
+    if (isBusy) {
+      trBtn.textContent = "⏳ 正在離線辨識字幕中...";
+    } else if (hasCues) {
+      trBtn.textContent = "🔄 重新語音辨識（會覆蓋字幕）";
+    } else {
+      trBtn.textContent = "✨ 一鍵生成字幕";
+    }
+  }
+  syncSimpleQuickTranslateBtn(proj, isBusy);
+  renderSimpleModelDownloadBox();
+
+  const activeBurnJob = (state.burnJobs || []).find(
+    (j) => j.project_id === proj?.id && (j.status === "running" || j.status === "queued")
+  );
+  simpleBurning = Boolean(activeBurnJob);
+
+  if (isBusy) {
+    updateSimpleProgress(proj.progress, proj.stage_message, { show: true });
+  } else if (activeBurnJob) {
+    updateSimpleProgress(
+      activeBurnJob.progress || 0.05,
+      activeBurnJob.message || "正在為你生成有字幕嘅 MP4 影片，請稍候...",
+      { show: true }
+    );
+  } else if (!simpleCueJobRunning) {
+    updateSimpleProgress(0, "", { show: false });
+  }
+
+  // Load media BEFORE syncing portrait-aware font pills & overlay
+  loadSimpleMedia(proj, { force: forceReloadMedia });
+
+  // Step 3: Presets, font size, download buttons
+  renderSimplePresets();
+  syncSimpleFontSlider();
+  setSimpleBurningState(simpleBurning);
+  const srtBtn = $("btnSimpleExportSrt");
+  if (srtBtn) srtBtn.disabled = !hasProj || !hasCues;
+
+  const latestOut = proj?.hardsub_outputs?.[0] || null;
+  showSimpleDownloadReady(proj?.id, latestOut);
+
+  // Right preview & cues
+  renderSimpleCueList();
+  updateSimpleSubtitleOverlay();
+}
+
+export function bindSimpleModeEvents({ onUploadFiles } = {}) {
+  // Topbar mode toggle
+  $("btnModeSimple")?.addEventListener("click", () => setUiMode("simple"));
+  $("btnModePro")?.addEventListener("click", () => setUiMode("pro"));
+  $("btnSimpleJumpPro")?.addEventListener("click", () => setUiMode("pro"));
+
+  // Step 1 upload triggers
+  const triggerFilePicker = () => $("fileInput")?.click();
+  const sdz = $("simpleDropZone");
+  sdz?.addEventListener("click", triggerFilePicker);
+  sdz?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      triggerFilePicker();
+    }
+  });
+  $("btnSimpleUploadAnother")?.addEventListener("click", triggerFilePicker);
+  $("btnSimpleReUpload")?.addEventListener("click", triggerFilePicker);
+
+  if (sdz) {
+    ["dragenter", "dragover"].forEach((ev) => {
+      sdz.addEventListener(ev, (e) => {
+        e.preventDefault();
+        sdz.classList.add("drag-over");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      sdz.addEventListener(ev, (e) => {
+        e.preventDefault();
+        sdz.classList.remove("drag-over");
+      });
+    });
+    sdz.addEventListener("drop", (e) => {
+      if (typeof onUploadFiles === "function") onUploadFiles(e.dataTransfer.files);
+    });
+  }
+
+  $("simpleProjectSelect")?.addEventListener("change", () => {
+    const pid = $("simpleProjectSelect").value;
+    if (pid && pid !== state.activeProjectId) {
+      emit("project:select", { projectId: pid });
+    }
+  });
+
+  // Step 2 language & style choice buttons
+  document.querySelectorAll("[data-simple-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lang = btn.dataset.simpleLang;
+      const quickLang = $("quickSourceLang");
+      if (quickLang) {
+        quickLang.value = lang;
+        quickLang.dispatchEvent(new Event("change"));
+      }
+      // Keep subtitle style sensible when toggling spoken language
+      if (lang === "en" && (state.activeStyle === "spoken" || state.activeStyle === "written")) {
+        state.activeStyle = "english";
+        if ($("quickStyle")) $("quickStyle").value = "english";
+      } else if (lang === "yue" && state.activeStyle === "english") {
+        state.activeStyle = "spoken";
+        if ($("quickStyle")) $("quickStyle").value = "both";
+      }
+      syncFontForStyle(state.activeStyle);
+      syncSimpleChoices();
+      renderSimpleCueList();
+      updateSimpleSubtitleOverlay();
+    });
+  });
+
+  document.querySelectorAll("[data-simple-style]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const choice = btn.dataset.simpleStyle;
+      const mappedActiveStyle = choice === "pure_written" ? "translated" : choice;
+      state.activeStyle = mappedActiveStyle;
+      // Map simple choice to rich generation target_style so user can also toggle later
+      const targetMap = {
+        spoken: "both",
+        written: "both",
+        spoken_en: "spoken_en",
+        english: "english",
+        pure_written: "pure_written",
+      };
+      if ($("quickStyle")) $("quickStyle").value = targetMap[choice] || choice;
+      if ($("burnStyle")) $("burnStyle").value = mappedActiveStyle;
+      syncFontForStyle(mappedActiveStyle);
+      scheduleSaveBurnOptions();
+      if (state.activeProject?.cues?.length) scheduleSaveCues();
+      syncSimpleChoices();
+      syncSimpleQuickTranslateBtn(state.activeProject, Boolean(state.activeProject && BUSY_STATUSES.has(state.activeProject.status)));
+      renderSimpleCueList();
+      updateSimpleSubtitleOverlay();
+    });
+  });
+
+  // Optional reference script sync with Pro drawer input
+  $("simpleRefScript")?.addEventListener("input", () => {
+    const val = $("simpleRefScript").value;
+    const proRef = $("referenceScriptInput");
+    if (proRef) {
+      proRef.value = val;
+      proRef.dispatchEvent(new Event("input"));
+    }
+  });
+
+  $("btnSimpleQuickTranslate")?.addEventListener("click", () => {
+    const dir = $("btnSimpleQuickTranslate")?.dataset?.direction;
+    if (!dir || simpleCueJobRunning) return;
+    if (dir === "pure_written") {
+      triggerPureWrittenTranslate();
+    } else {
+      triggerConversion(dir);
+    }
+  });
+
+  $("btnSimpleTranscribe")?.addEventListener("click", () => {
+    const simpleStyle = getSimpleStyleValue();
+    const targetMap = {
+      spoken: "both",
+      written: "both",
+      spoken_en: "spoken_en",
+      english: "english",
+      pure_written: "pure_written",
+    };
+    const targetStyleOverride = simpleStyle ? targetMap[simpleStyle] || simpleStyle : null;
+    emit("project:transcribe", {
+      maxCharsOverride: isActiveProjectPortrait() ? PORTRAIT_MAX_CHARS_PER_LINE : null,
+      proofreadEngineOverride: "local_llm",
+      targetStyleOverride,
+    });
+  });
+
+  // Step 3 font size slider & quick 細/中/大 pills synced directly with Pro burn slider + Undo history
+  const applySimpleFontSize = (val, { isSlider = false, preSnap = null } = {}) => {
+    const num = Math.max(18, Math.min(120, Math.round(Number(val) || 56)));
+    if (isSlider) {
+      recordSliderBurst("調整字體大小", preSnap);
+    } else {
+      pushUndoSnapshot("調整字體大小", preSnap);
+    }
+    if ($("simpleFontSize")) $("simpleFontSize").value = String(num);
+    if ($("simpleFontSizeVal")) $("simpleFontSizeVal").textContent = String(num);
+    if ($("burnFontSize")) {
+      $("burnFontSize").value = String(num);
+      if ($("burnSizeVal")) $("burnSizeVal").textContent = String(num);
+    }
+    syncSimpleFontSlider();
+    scheduleSaveBurnOptions();
+    renderSimplePresets();
+    updateSimpleSubtitleOverlay();
+  };
+
+  let simpleSizePreSnap = null;
+  $("simpleFontSize")?.addEventListener("pointerdown", () => {
+    simpleSizePreSnap = createHistorySnapshot();
+  });
+  $("simpleFontSize")?.addEventListener("focus", () => {
+    if (!simpleSizePreSnap) simpleSizePreSnap = createHistorySnapshot();
+  });
+  $("simpleFontSize")?.addEventListener("input", () => {
+    applySimpleFontSize($("simpleFontSize").value, { isSlider: true, preSnap: simpleSizePreSnap });
+    simpleSizePreSnap = null;
+  });
+
+  document.querySelectorAll("[data-simple-size]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.simpleSize;
+      const presetMap = isActiveProjectPortrait()
+        ? SIMPLE_SIZE_PRESETS.portrait
+        : SIMPLE_SIZE_PRESETS.landscape;
+      if (presetMap[key]) applySimpleFontSize(presetMap[key], { isSlider: false });
+    });
+  });
+
+  $("btnSimpleBurn")?.addEventListener("click", async () => {
+    if (!state.activeProject || simpleBurning) return;
+    if ($("burnStyle")) $("burnStyle").value = state.activeStyle;
+    setSimpleBurningState(true);
+    updateSimpleProgress(0.05, "正在為你生成有字幕嘅 MP4 影片，請稍候...", { show: true });
+    const ok = await startBurnIn();
+    if (!ok) {
+      setSimpleBurningState(false);
+      updateSimpleProgress(0, "", { show: false });
+    }
+  });
+
+  $("btnSimpleExportSrt")?.addEventListener("click", async () => {
+    if (!state.activeProject) return;
+    await flushSaveCues();
+    window.location.href = `/api/projects/${state.activeProject.id}/export?fmt=srt&style=${state.activeStyle}`;
+    toast("已開始下載 .SRT 字幕檔", "ok");
+  });
+
+  // Right-side simple video + 48kHz audio player bindings
+  const video = $("simpleVideo");
+  const audio = $("simpleAudio");
+  const playBtn = $("btnSimplePlayPause");
+
+  const updatePlayBtn = () => {
+    if (playBtn) playBtn.textContent = video?.paused ? "▶ 播放預覽" : "⏸ 暫停";
+  };
+
+  playBtn?.addEventListener("click", toggleSimplePlayback);
+  $("btnSimpleStepBack")?.addEventListener("click", () => {
+    if (!video || !state.activeProject) return;
+    seekSimpleVideo((video.currentTime || 0) - 2, false);
+  });
+  $("btnSimpleStepFwd")?.addEventListener("click", () => {
+    if (!video || !state.activeProject) return;
+    seekSimpleVideo((video.currentTime || 0) + 2, false);
+  });
+
+  const seekBar = $("simpleSeekBar");
+  seekBar?.addEventListener("pointerdown", (e) => {
+    isSeekingSimple = true;
+    try {
+      seekBar.setPointerCapture(e.pointerId);
+    } catch (_) {}
+  });
+  const finishSeek = () => {
+    isSeekingSimple = false;
+  };
+  seekBar?.addEventListener("pointerup", finishSeek);
+  seekBar?.addEventListener("pointercancel", finishSeek);
+  window.addEventListener("pointerup", finishSeek);
+  window.addEventListener("pointercancel", finishSeek);
+  seekBar?.addEventListener("input", () => {
+    const dur = getSimpleDuration();
+    if (!dur) return;
+    const target = (Number(seekBar.value) / 1000) * dur;
+    seekSimpleVideo(target, false);
+  });
+  seekBar?.addEventListener("change", () => {
+    isSeekingSimple = false;
+    const dur = getSimpleDuration();
+    if (!dur) return;
+    const target = (Number(seekBar.value) / 1000) * dur;
+    seekSimpleVideo(target, false);
+  });
+
+  video?.addEventListener("play", () => {
+    updatePlayBtn();
+    if (simpleUseSeparateAudio && audio?.src && audio.paused) {
+      try {
+        audio.currentTime = video.currentTime || 0;
+      } catch (_) {}
+      audio.play().catch(() => {});
+    }
+  });
+  video?.addEventListener("pause", () => {
+    updatePlayBtn();
+    if (simpleUseSeparateAudio && !audio.paused) audio.pause();
+  });
+  video?.addEventListener("waiting", () => {
+    if (simpleUseSeparateAudio && !audio.paused) audio.pause();
+  });
+  video?.addEventListener("playing", () => {
+    if (simpleUseSeparateAudio && audio?.src && audio.paused && !video.paused) {
+      try {
+        if (Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.08) {
+          audio.currentTime = video.currentTime || 0;
+        }
+      } catch (_) {}
+      audio.play().catch(() => {});
+    }
+  });
+  video?.addEventListener("seeking", () => {
+    if (simpleUseSeparateAudio && audio?.src) {
+      try {
+        audio.currentTime = video.currentTime || 0;
+      } catch (_) {}
+    }
+  });
+  video?.addEventListener("ended", () => {
+    updatePlayBtn();
+    if (simpleUseSeparateAudio && !audio.paused) audio.pause();
+  });
+  audio?.addEventListener("error", () => {
+    if (simpleUseSeparateAudio) {
+      simpleUseSeparateAudio = false;
+      if (video) video.muted = false;
+    }
+  });
+  video?.addEventListener("timeupdate", () => {
+    if (!isSeekingSimple) syncSimpleSeekBar();
+    const nowMs = performance.now();
+    if (simpleUseSeparateAudio && !video.paused && audio?.src) {
+      if (audio.paused && audio.readyState >= 2) {
+        try {
+          audio.currentTime = video.currentTime || 0;
+        } catch (_) {}
+        audio.play().catch(() => {});
+      } else if (
+        !audio.paused &&
+        nowMs - lastSimpleAudioSyncMs > 1500 &&
+        Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.35
+      ) {
+        lastSimpleAudioSyncMs = nowMs;
+        try {
+          audio.currentTime = video.currentTime;
+        } catch (_) {}
+      }
+    }
+    updateSimpleSubtitleOverlay();
+  });
+  video?.addEventListener("loadedmetadata", () => {
+    syncSimpleSeekBar();
+    layoutSimpleSubtitleStage();
+    syncSimpleFontSlider();
+    updateSimpleSubtitleOverlay();
+  });
+
+  const playerBox = $("simplePlayerBox");
+  if (playerBox && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (currentMode === "simple") {
+        layoutSimpleSubtitleStage();
+        updateSimpleSubtitleOverlay();
+      }
+    });
+    ro.observe(playerBox);
+  }
+  window.addEventListener("resize", () => {
+    if (currentMode === "simple") {
+      layoutSimpleSubtitleStage();
+      updateSimpleSubtitleOverlay();
+    }
+  });
+
+  on("presets:render", () => {
+    if (currentMode === "simple") renderSimplePresets();
+  });
+  on("history:applied", () => {
+    if (currentMode === "simple") syncSimpleModeUI();
+  });
+  on("burn:queue-synced", () => {
+    if (currentMode === "simple") syncSimpleModeUI();
+  });
+  on("simple:sync", () => {
+    if (currentMode === "simple") syncSimpleModeUI();
+  });
+  on("simple:progress", ({ show = true, progress = 0, message = "" } = {}) => {
+    setSimpleCueJobRunning(show);
+    updateSimpleProgress(progress, message, { show });
+  });
+  on("simple:toggle-playback", toggleSimplePlayback);
+
+  // Restore persisted UI mode (defaults to "simple" for zero-friction onboarding)
+  try {
+    const savedMode = localStorage.getItem(UI_MODE_STORAGE_KEY);
+    if (savedMode === "pro" || savedMode === "simple") {
+      setUiMode(savedMode, { persist: false });
+    } else {
+      setUiMode("simple", { persist: false });
+    }
+  } catch (_) {
+    setUiMode("simple", { persist: false });
+  }
+}
