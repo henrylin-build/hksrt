@@ -1,0 +1,20 @@
+name: "✨ 許願新功能 / Feature Request"
+description: "有咩剪片、字幕特效或香港創作者工作流想 HKSRT 支援？歡迎提出！"
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "你目前遇緊咩痛點或使用場景？"
+      placeholder: "例如：剪 Reels 時經常要..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "你理想中嘅功能係點運作？"
+      placeholder: "例如：希望喺簡易模式加一個按鈕可以..."
+    validations:
+      required: true

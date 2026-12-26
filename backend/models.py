@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 HEX_COLOR_RE = re.compile(r"^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$")
 
@@ -143,6 +143,8 @@ class BurnInOptions(BaseModel):
     shadow_blur: int = Field(default=6, ge=0, le=24)
     emphasis_enabled: bool = True
     emphasis_color: str = "#FACC15"
+    emphasis_scale: float = Field(default=1.0, ge=1.0, le=1.5)
+    subtitle_animation: Literal["none", "pop", "slide", "slam"] = "none"
     karaoke_mode: Literal["off", "word", "pill", "fill"] = "off"
     karaoke_color: str = "#FDE047"
     karaoke_text_color: str = "#111827"
@@ -199,6 +201,11 @@ class TextOverlay(BaseModel):
     text_color: str = "#FFFFFF"
     stroke_color: str = "#000000"
     stroke_width: int = Field(default=3, ge=0, le=12)
+    outer_stroke_color: Optional[str] = None
+    outer_stroke_width: int = Field(default=0, ge=0, le=16)
+    rotation: float = Field(default=0.0, ge=-25.0, le=25.0)
+    animation: Literal["none", "pop", "slam", "slide"] = "none"
+    variety_preset: Optional[Literal["burst", "punchline", "info", "warn"]] = None
     bg_enabled: bool = True
     bg_color: str = "#000000"
     bg_opacity: float = Field(default=0.62, ge=0.0, le=1.0)
@@ -212,6 +219,19 @@ class TextOverlay(BaseModel):
     @classmethod
     def _check_overlay_colors(cls, v: str) -> str:
         return _validate_hex_color(v)
+
+    @field_validator("outer_stroke_color")
+    @classmethod
+    def _check_outer_stroke_color(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        return _validate_hex_color(v)
+
+    @model_validator(mode="after")
+    def _check_time_range(self) -> TextOverlay:
+        if self.end is not None and self.end <= self.start:
+            raise ValueError("結束時間必須大於開始時間")
+        return self
 
 
 MAX_TEXT_OVERLAYS = 30
@@ -311,6 +331,15 @@ class HighlightRequest(BaseModel):
     target_field: Literal["auto", "spoken_text", "written_text", "english_text", "translated_text"] = "auto"
     llm_model: Optional[str] = None
     max_per_cue: int = Field(default=2, ge=1, le=4)
+
+
+class VarietyCalloutsRequest(BaseModel):
+    engine: Literal["local_llm", "rules"] = "local_llm"
+    target_field: Literal["auto", "spoken_text", "written_text", "english_text", "translated_text"] = "auto"
+    llm_model: Optional[str] = None
+    max_callouts: int = Field(default=5, ge=2, le=10)
+    replace_existing_ai: bool = True
+    also_highlight_keywords: bool = False
 
 
 class ProofreadRequest(BaseModel):

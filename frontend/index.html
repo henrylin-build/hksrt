@@ -357,6 +357,19 @@
                   </select>
                 </label>
                 <label class="field">
+                  <span>主字幕進場動畫（綜藝感）</span>
+                  <select id="burnSubtitleAnim" class="select-sm">
+                    <option value="none">關閉（靜態字幕）</option>
+                    <option value="pop">彈跳 Pop-in（彈性果凍）</option>
+                    <option value="slide">急煞滑入 Slide-up</option>
+                    <option value="slam">重擊 Slam（爆點砸落）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>重點詞放大倍率 (<span id="burnEmphasisScaleVal">1.00×</span>)</span>
+                  <input id="burnEmphasisScale" type="range" min="100" max="145" step="5" value="100" title="AI 標記嘅重點詞自動放大（推薦 1.25×）" />
+                </label>
+                <label class="field">
                   <span>軟陰影 Drop Shadow (<span id="burnShadowVal">72</span>%)</span>
                   <input id="burnShadowOpacity" type="range" min="0" max="100" value="72" />
                 </label>
@@ -386,8 +399,10 @@
             <!-- Extra Free-Positioned Text Overlays Pane -->
             <div id="dockOverlays" class="dock-pane hidden">
               <div class="ov-toolbar">
-                <button id="btnAddOverlayCustom" type="button" class="btn btn-primary btn-xs">+ 新增文字</button>
-                <button id="btnAddOverlayTitle" type="button" class="btn btn-secondary btn-xs">+ 頂部固定標題</button>
+                <button id="btnAiVarietyCallouts" type="button" class="btn btn-primary btn-xs" title="由本地 AI 睇晒全片自動揀 3–6 個高光位，生成帶彈跳／重擊動畫、雙層描邊與微斜角度嘅綜藝花字">✨ AI 一鍵生成綜藝花字</button>
+                <button id="btnClearAiVariety" type="button" class="btn btn-danger-ghost btn-xs hidden" title="清除所有 AI 自動生成嘅綜藝花字（保留手動標題／水印）">清除 AI 花字</button>
+                <button id="btnAddOverlayCustom" type="button" class="btn btn-secondary btn-xs">+ 新增文字</button>
+                <button id="btnAddOverlayTitle" type="button" class="btn btn-ghost btn-xs">+ 頂部固定標題</button>
                 <button id="btnAddOverlayBadge" type="button" class="btn btn-ghost btn-xs">+ 角落水印</button>
                 <button id="btnAddOverlayCallout" type="button" class="btn btn-ghost btn-xs">+ 當前時間註解</button>
                 <span class="muted ov-toolbar-hint">💡 直接喺影片上按住文字拖拉到任意位置，燒錄 MP4 會一併合成</span>
@@ -451,7 +466,27 @@
                   </label>
                   <label class="field">
                     <span>描邊粗幼 (<span id="ovStrokeWidthVal">3</span>)</span>
-                    <input id="ovStrokeWidth" type="range" min="0" max="10" value="3" />
+                    <input id="ovStrokeWidth" type="range" min="0" max="12" value="3" />
+                  </label>
+                  <label class="field">
+                    <span>外層描邊（雙層花字 <span id="ovOuterStrokeWidthVal">0</span>）</span>
+                    <div class="color-pair">
+                      <input id="ovOuterStrokeWidth" type="range" min="0" max="14" value="0" style="flex:1;" />
+                      <input id="ovOuterStrokeColor" type="color" value="#FFFFFF" title="外層描邊顏色" />
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>進場動畫</span>
+                    <select id="ovAnimation" class="select-sm">
+                      <option value="none">無（靜態）</option>
+                      <option value="pop">彈跳 Pop-in</option>
+                      <option value="slam">重擊 Slam</option>
+                      <option value="slide">急煞滑入 Slide</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>微斜角度 (<span id="ovRotationVal">0</span>°)</span>
+                    <input id="ovRotation" type="range" min="-18" max="18" step="0.5" value="0" />
                   </label>
                   <label class="field">
                     <span>字色 / 底框色 / 描邊色</span>
@@ -763,6 +798,38 @@
               </div>
             </div>
 
+            <!-- Variety Show AI Callouts + Animated Subtitles (Simple Mode) -->
+            <div class="simple-variety-panel">
+              <div class="simple-variety-head">
+                <span class="simple-field-label">🎉 綜藝感動態字幕（選用）</span>
+                <span id="simpleVarietyCountBadge" class="simple-variety-badge hidden">0 個花字</span>
+              </div>
+
+              <div class="simple-variety-actions">
+                <button id="btnSimpleVarietyCallouts" type="button" class="btn btn-secondary btn-sm simple-variety-cta" disabled title="由本地 AI 睇晒全片自動揀 3–6 個高光位，加上彈跳／重擊動畫同雙層描邊綜藝花字">
+                  ✨ AI 一鍵加綜藝花字
+                </button>
+                <button id="btnSimpleClearVariety" type="button" class="btn btn-danger-ghost btn-xs hidden" title="清除 AI 綜藝花字">
+                  清除花字
+                </button>
+              </div>
+
+              <div class="simple-anim-group">
+                <span class="simple-sub-label">主字幕進場動畫</span>
+                <div class="simple-anim-pills" role="group" aria-label="主字幕進場動畫">
+                  <button type="button" class="simple-size-chip active" data-simple-anim="none">靜態</button>
+                  <button type="button" class="simple-size-chip" data-simple-anim="pop">彈跳 Pop</button>
+                  <button type="button" class="simple-size-chip" data-simple-anim="slide">滑入 Slide</button>
+                  <button type="button" class="simple-size-chip" data-simple-anim="slam">重擊 Slam</button>
+                </div>
+              </div>
+
+              <label class="simple-toggle-row simple-emphasis-toggle" title="用本地 AI 標記每句嘅重點詞（例如數字、品牌、爆點），自動變色兼放大 1.25×">
+                <input id="simpleEmphasisBoost" type="checkbox" />
+                <span>🔥 重點詞自動變色＋放大 1.25×</span>
+              </label>
+            </div>
+
             <div id="simpleDownloadReady" class="simple-download-ready hidden">
               <span class="simple-download-ready-text">✅ 字幕影片已經準備好！</span>
               <a id="simpleDownloadLink" class="btn btn-primary btn-sm" href="#" download>⬇ 立即下載 MP4</a>
@@ -795,6 +862,7 @@
               <audio id="simpleAudio" preload="auto"></audio>
               <div id="simpleEmptyPreview" class="empty-hint">放入影片後就會喺呢度顯示即時畫面預覽</div>
               <div id="simpleSubtitleStage" class="simple-subtitle-stage">
+                <div id="simpleExtraTextLayer" class="simple-extra-text-layer"></div>
                 <div id="simpleSubtitleOverlay" class="simple-subtitle-overlay hidden">
                   <div id="simpleOvPrimary" class="simple-ov-primary"></div>
                   <div id="simpleOvSecondary" class="simple-ov-secondary hidden"></div>

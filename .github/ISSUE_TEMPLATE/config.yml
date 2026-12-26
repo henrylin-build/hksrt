@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "💬 Threads 交流與企業客製查詢 (@henrylin.build)"
+    url: https://www.threads.com/@henrylin.build
+    about: "想分享使用心得、查詢中小企自動化方案或客製化工具，歡迎直接喺 Threads 搵我。"
+  - name: "⬇️ 下載最新 Apple Silicon 安裝包 (.dmg)"
+    url: https://henrylin-build.github.io/hksrt/
+    about: "回報問題前可先確認是否已更新至最新版本。"

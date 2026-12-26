@@ -20,6 +20,7 @@ from ..storage import (
     load_settings,
     project_dir,
     save_project,
+    update_project_if_exists,
 )
 from .deps import get_project_or_404, queue_manager, stream_file_with_range
 
@@ -133,11 +134,13 @@ def remove_project(project_id: str):
 
 @router.post("/api/projects/{project_id}/transcribe")
 def re_transcribe(project_id: str, body: Optional[TranscribeTriggerRequest] = None):
-    proj = get_project_or_404(project_id)
-    if body:
+    if body and body.asr_model and body.asr_model not in get_allowed_model_ids():
+        raise HTTPException(status_code=400, detail=f"不支援的語音辨識模型：{body.asr_model}")
+
+    def _mut(proj: Project) -> None:
+        if not body:
+            return
         if body.asr_model:
-            if body.asr_model not in get_allowed_model_ids():
-                raise HTTPException(status_code=400, detail=f"不支援的語音辨識模型：{body.asr_model}")
             proj.asr_model = body.asr_model
         if body.source_language:
             proj.source_language = body.source_language
@@ -155,7 +158,10 @@ def re_transcribe(project_id: str, body: Optional[TranscribeTriggerRequest] = No
             proj.strip_trailing_punct = body.strip_trailing_punct
         if body.fast_speech_mode is not None:
             proj.fast_speech_mode = body.fast_speech_mode
-        save_project(proj)
+
+    updated = update_project_if_exists(project_id, _mut)
+    if not updated:
+        raise HTTPException(status_code=404, detail="找不到此項目")
     queue_manager.enqueue_transcription(project_id)
     return {"status": "queued", "project_id": project_id}
 

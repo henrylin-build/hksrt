@@ -2,6 +2,7 @@
 
 import {
   $,
+  api,
   formatDurationShort,
   formatFps,
   formatTime,
@@ -10,6 +11,7 @@ import {
 } from "./state.js";
 import { emit, on } from "./bus.js";
 import {
+  buildDoubleOutlineShadow,
   buildTextOutlineShadow,
   computeActiveWordIndex,
   findActiveCueAt,
@@ -19,11 +21,14 @@ import {
 import { getBurnOptionsFromUI, scheduleSaveBurnOptions, syncFontForStyle } from "./burnOptions.js";
 import { applyStylePreset, isPresetMatchingUI } from "./stylePresets.js";
 import {
+  clearAiVarietyCallouts,
   flushSaveCues,
   importSubtitlesFile,
   scheduleSaveCues,
+  triggerAutoHighlight,
   triggerConversion,
   triggerPureWrittenTranslate,
+  triggerVarietyCallouts,
 } from "./cueActions.js";
 import { startBurnIn } from "./burnQueue.js";
 import {
@@ -50,10 +55,173 @@ let currentMode = "simple";
 let simpleUseSeparateAudio = false;
 let loadedMediaProjectId = null;
 let simpleBurning = false;
-let simpleCueJobRunning = false;
+const runningSimpleCueProjects = new Set();
 let lastSimpleAudioSyncMs = 0;
+
+function isSimpleCueJobRunning(projectId = state.activeProjectId) {
+  return Boolean(projectId && runningSimpleCueProjects.has(projectId));
+}
 let isSeekingSimple = false;
 let simpleStageRect = { left: 0, top: 0, width: 0, height: 0, isPortrait: false };
+let lastAnimatedSimpleCueId = null;
+
+function hexToRgbaSimple(hex, opacity) {
+  const clean = String(hex || "#000000").replace("#", "");
+  if (clean.length !== 6) return `rgba(0, 0, 0, ${opacity.toFixed(2)})`;
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return `rgba(${r}, ${g}, ${b}, ${opacity.toFixed(2)})`;
+}
+
+function clearSimpleAnim(el) {
+  el?.classList.remove("anim-enter-pop", "anim-enter-slam", "anim-enter-slide");
+}
+
+function replaySimpleAnim(el, animName) {
+  if (!el) return;
+  clearSimpleAnim(el);
+  if (!animName || animName === "none") return;
+  void el.offsetWidth;
+  el.classList.add(`anim-enter-${animName}`);
+  el.addEventListener("animationend", () => clearSimpleAnim(el), { once: true });
+}
+
+function syncSimpleVarietyControls() {
+  const proj = state.activeProject;
+  const hasProj = Boolean(proj);
+  const hasCues = Boolean(proj?.cues?.length);
+  const isBusy = Boolean(proj && BUSY_STATUSES.has(proj.status));
+  const cueRunning = isSimpleCueJobRunning(proj?.id);
+  const overlays = proj?.text_overlays || [];
+  const aiCount = overlays.filter((o) => String(o.id || "").startsWith("ov_ai_")).length;
+
+  const badge = $("simpleVarietyCountBadge");
+  if (badge) {
+    badge.classList.toggle("hidden", aiCount <= 0);
+    badge.textContent = `已加入 ${aiCount} 個花字`;
+  }
+  const genBtn = $("btnSimpleVarietyCallouts");
+  if (genBtn) {
+    genBtn.disabled = !hasProj || !hasCues || isBusy || cueRunning;
+    genBtn.textContent = cueRunning
+      ? "⏳ 本地 AI 正在生成綜藝特效..."
+      : aiCount > 0
+        ? "✨ 重新生成 AI 綜藝花字"
+        : "✨ AI 一鍵加綜藝花字";
+  }
+  $("btnSimpleClearVariety")?.classList.toggle("hidden", aiCount <= 0);
+
+  const curAnim = $("burnSubtitleAnim")?.value || "none";
+  document.querySelectorAll("[data-simple-anim]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.simpleAnim === curAnim);
+  });
+
+  const curScale = Number($("burnEmphasisScale")?.value || 100);
+  if ($("simpleEmphasisBoost")) {
+    $("simpleEmphasisBoost").checked = curScale >= 115;
+  }
+}
+
+function renderSimpleExtraTextOverlays(curTime, dispW, dispH, isPlaying) {
+  const layer = $("simpleExtraTextLayer");
+  if (!layer) return;
+  const overlays = (state.activeProject?.text_overlays || []).filter((ov) => {
+    if (!ov?.visible || !(ov.text || "").trim()) return false;
+    const s = Number(ov.start || 0);
+    if (curTime < s) return false;
+    if (ov.end !== null && ov.end !== undefined && curTime > Number(ov.end)) return false;
+    return true;
+  });
+
+  if (!overlays.length) {
+    layer.innerHTML = "";
+    return;
+  }
+
+  const scale = Math.min(dispW, dispH) / 1080.0;
+  const activeIds = new Set(overlays.map((o) => o.id));
+  Array.from(layer.children).forEach((el) => {
+    if (!activeIds.has(el.dataset.overlayId)) el.remove();
+  });
+
+  overlays.forEach((ov) => {
+    let wrap = layer.querySelector(`.simple-extra-text-wrap[data-overlay-id="${CSS.escape(ov.id)}"]`);
+    let isFresh = false;
+    if (!wrap) {
+      isFresh = true;
+      wrap = document.createElement("div");
+      wrap.className = "simple-extra-text-wrap";
+      wrap.dataset.overlayId = ov.id;
+      const box = document.createElement("div");
+      box.className = "simple-extra-text-box";
+      wrap.appendChild(box);
+      layer.appendChild(wrap);
+    }
+
+    const box = wrap.firstElementChild;
+    const fontPx = Math.max(8, (ov.font_size || 56) * scale);
+    const padX = Math.max(4, fontPx * 0.42);
+    const padY = Math.max(2, fontPx * 0.24);
+    const radius = Math.max(3, fontPx * 0.24);
+    const rot = Number(ov.rotation || 0);
+    const strokePx = (ov.stroke_width || 0) * scale;
+    const outerPx = ov.outer_stroke_color && (ov.outer_stroke_width || 0) > 0
+      ? ov.outer_stroke_width * scale
+      : 0;
+    const dropShadowCss = ov.shadow_enabled !== false
+      ? `${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round((ov.shadow_blur || 6) * scale))}px rgba(0,0,0,${Number(ov.shadow_opacity ?? 0.72).toFixed(2)})`
+      : "none";
+
+    wrap.style.left = `${((ov.pos_x ?? 0.5) * 100).toFixed(2)}%`;
+    wrap.style.top = `${((ov.pos_y ?? 0.18) * 100).toFixed(2)}%`;
+    wrap.style.maxWidth = `${Math.round((ov.max_width_ratio ?? 0.86) * 100)}%`;
+
+    box.textContent = (ov.text || "").trim();
+    box.style.fontSize = `${fontPx.toFixed(1)}px`;
+    box.style.color = ov.text_color || "#FFFFFF";
+    box.style.padding = `${padY.toFixed(1)}px ${padX.toFixed(1)}px`;
+    box.style.borderRadius = `${radius.toFixed(1)}px`;
+    box.style.background = ov.bg_enabled && (ov.bg_opacity ?? 0.62) > 0
+      ? hexToRgbaSimple(ov.bg_color || "#000000", Number(ov.bg_opacity ?? 0.62))
+      : "transparent";
+    box.style.textShadow = buildDoubleOutlineShadow(
+      strokePx,
+      ov.stroke_color || "#000000",
+      outerPx,
+      ov.outer_stroke_color || null,
+      dropShadowCss
+    );
+    box.style.setProperty("--ov-rot", `${rot}deg`);
+    box.style.transform = `rotate(${rot}deg)`;
+
+    // Edge-clamp inside the actual video rectangle (mirrors backend/renderer.py clamping)
+    const edgePad = Math.max(4, Math.round(Math.min(dispW, dispH) * 0.025));
+    const ow = wrap.offsetWidth;
+    const oh = wrap.offsetHeight;
+    let cx = dispW * (ov.pos_x ?? 0.5);
+    let cy = dispH * (ov.pos_y ?? 0.18);
+    if (ow > 0) {
+      const minCx = Math.min(dispW / 2, edgePad + ow / 2);
+      const maxCx = Math.max(dispW / 2, dispW - edgePad - ow / 2);
+      cx = Math.max(minCx, Math.min(maxCx, cx));
+    }
+    if (oh > 0) {
+      const minCy = Math.min(dispH / 2, edgePad + oh / 2);
+      const maxCy = Math.max(dispH / 2, dispH - edgePad - oh / 2);
+      cy = Math.max(minCy, Math.min(maxCy, cy));
+    }
+    wrap.style.left = `${cx.toFixed(1)}px`;
+    wrap.style.top = `${cy.toFixed(1)}px`;
+
+    const anim = ov.animation || "none";
+    if (anim === "none") {
+      clearSimpleAnim(box);
+    } else if (isFresh && isPlaying) {
+      replaySimpleAnim(box, anim);
+    }
+  });
+}
 
 const SIMPLE_SIZE_PRESETS = {
   portrait: { sm: 32, md: 44, lg: 56 },
@@ -189,20 +357,33 @@ function syncSimpleQuickTranslateBtn(proj, isBusy) {
     btn.dataset.direction = "";
     return;
   }
+  const cueRunning = isSimpleCueJobRunning(proj?.id);
   btn.classList.remove("hidden");
   btn.dataset.direction = spec.direction;
-  btn.disabled = isBusy || simpleCueJobRunning;
-  btn.textContent = simpleCueJobRunning ? "⏳ 正在用本地 AI 直接翻譯現有字幕..." : spec.label;
+  btn.disabled = isBusy || cueRunning;
+  btn.textContent = cueRunning ? "⏳ 正在用本地 AI 直接翻譯現有字幕..." : spec.label;
 }
 export function getUiMode() {
   return currentMode;
 }
 
-export function setSimpleCueJobRunning(isRunning) {
-  simpleCueJobRunning = Boolean(isRunning);
+export function setSimpleCueJobRunning(isRunning, projectId = state.activeProjectId) {
+  if (projectId) {
+    if (isRunning) runningSimpleCueProjects.add(projectId);
+    else runningSimpleCueProjects.delete(projectId);
+  }
   const proj = state.activeProject;
+  const hasProj = Boolean(proj);
   const isBusy = Boolean(proj && BUSY_STATUSES.has(proj.status));
+  const cueRunning = isSimpleCueJobRunning(proj?.id);
+  if ($("btnSimpleTranscribe")) {
+    $("btnSimpleTranscribe").disabled = !hasProj || isBusy || cueRunning;
+  }
+  if ($("btnSimpleImportSubtitles")) {
+    $("btnSimpleImportSubtitles").disabled = !hasProj || isBusy || cueRunning;
+  }
   syncSimpleQuickTranslateBtn(proj, isBusy);
+  syncSimpleVarietyControls();
   renderSimpleModelDownloadBox();
 }
 
@@ -408,8 +589,12 @@ export function renderSimplePresets() {
       applyStylePreset(preset);
       syncSimpleChoices();
       syncSimpleFontSlider();
+      syncSimpleVarietyControls();
       renderSimplePresets();
       renderSimpleCueList();
+      if (($("burnSubtitleAnim")?.value || "none") === "none") {
+        clearSimpleAnim($("simpleSubtitleOverlay"));
+      }
       updateSimpleSubtitleOverlay();
     });
     wrap.appendChild(btn);
@@ -449,12 +634,19 @@ export function updateSimpleSubtitleOverlay() {
 
   const proj = state.activeProject;
   const cues = proj?.cues || [];
+  const dispW = simpleStageRect.width || video.clientWidth || 320;
+  const dispH = simpleStageRect.height || video.clientHeight || 180;
+  const cur = video.currentTime || 0;
+  const isPlaying = !video.paused;
+
+  renderSimpleExtraTextOverlays(cur, dispW, dispH, isPlaying);
+
   if (!proj || !cues.length) {
+    lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
     return;
   }
 
-  const cur = video.currentTime || 0;
   let cue = findActiveCueAt(cues, cur);
   if (!cue && video.paused && cur < 0.05) {
     // Show the first cue as a helpful live style preview when paused at 00:00
@@ -462,6 +654,7 @@ export function updateSimpleSubtitleOverlay() {
   }
 
   if (!cue) {
+    lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
     document.querySelectorAll("#simpleCueList .simple-cue-row.active").forEach((row) => {
       row.classList.remove("active");
@@ -471,13 +664,12 @@ export function updateSimpleSubtitleOverlay() {
 
   const { primary, secondary } = resolveCueLines(cue, state.activeStyle, proj.source_language || "yue");
   if (!primary && !secondary) {
+    lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
     return;
   }
 
   const opts = getBurnOptionsFromUI();
-  const dispW = simpleStageRect.width || video.clientWidth || 320;
-  const dispH = simpleStageRect.height || video.clientHeight || 180;
   // Exact same shorter-side scaling as backend/renderer.py and Pro Mode overlay.js
   const scale = Math.min(dispW, dispH) / 1080.0;
   const pSize = Math.max(8, (opts.font_size || 56) * scale);
@@ -548,6 +740,19 @@ export function updateSimpleSubtitleOverlay() {
   }
   box.style.left = `${cx.toFixed(1)}px`;
   box.style.top = `${cy.toFixed(1)}px`;
+
+  const subAnim = opts.subtitle_animation || "none";
+  if (subAnim === "none") {
+    lastAnimatedSimpleCueId = null;
+    clearSimpleAnim(box);
+  } else if (isPlaying) {
+    if (cue.id !== lastAnimatedSimpleCueId) {
+      lastAnimatedSimpleCueId = cue.id;
+      replaySimpleAnim(box, subAnim);
+    }
+  } else {
+    lastAnimatedSimpleCueId = null;
+  }
 
   // Highlight active row in simple cue list
   document.querySelectorAll("#simpleCueList .simple-cue-row").forEach((row) => {
@@ -622,8 +827,8 @@ export function renderSimpleCueList() {
       const actionBtn = document.createElement("button");
       actionBtn.type = "button";
       actionBtn.className = "btn btn-primary btn-xs";
-      actionBtn.disabled = isBusy || simpleCueJobRunning;
-      actionBtn.textContent = simpleCueJobRunning ? "⏳ 翻譯中..." : spec.shortBtn;
+      actionBtn.disabled = isBusy || isSimpleCueJobRunning(proj?.id);
+      actionBtn.textContent = isSimpleCueJobRunning(proj?.id) ? "⏳ 翻譯中..." : spec.shortBtn;
       actionBtn.addEventListener("click", () => {
         if (spec.direction === "pure_written") {
           triggerPureWrittenTranslate();
@@ -770,6 +975,8 @@ export function renderSimpleModelDownloadBox() {
         b.disabled = true;
         try {
           await handler();
+        } catch (e) {
+          toast(`操作失敗：${e.message || e}`, "err", 4500);
         } finally {
           b.disabled = false;
         }
@@ -904,9 +1111,10 @@ export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
     refInput.value = proj?.reference_script || "";
   }
 
+  const cueRunning = isSimpleCueJobRunning(proj?.id);
   const trBtn = $("btnSimpleTranscribe");
   if (trBtn) {
-    trBtn.disabled = !hasProj || isBusy || simpleCueJobRunning;
+    trBtn.disabled = !hasProj || isBusy || cueRunning;
     if (isBusy) {
       trBtn.textContent = "⏳ 正在離線辨識字幕中...";
     } else if (hasCues) {
@@ -917,7 +1125,7 @@ export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
   }
   const impBtn = $("btnSimpleImportSubtitles");
   if (impBtn) {
-    impBtn.disabled = !hasProj || isBusy || simpleCueJobRunning;
+    impBtn.disabled = !hasProj || isBusy || cueRunning;
   }
   syncSimpleQuickTranslateBtn(proj, isBusy);
   renderSimpleModelDownloadBox();
@@ -935,16 +1143,17 @@ export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
       activeBurnJob.message || "正在為你生成有字幕嘅 MP4 影片，請稍候...",
       { show: true }
     );
-  } else if (!simpleCueJobRunning) {
+  } else if (!cueRunning) {
     updateSimpleProgress(0, "", { show: false });
   }
 
   // Load media BEFORE syncing portrait-aware font pills & overlay
   loadSimpleMedia(proj, { force: forceReloadMedia });
 
-  // Step 3: Presets, font size, download buttons
+  // Step 3: Presets, font size, variety FX, download buttons
   renderSimplePresets();
   syncSimpleFontSlider();
+  syncSimpleVarietyControls();
   setSimpleBurningState(simpleBurning);
   const srtBtn = $("btnSimpleExportSrt");
   if (srtBtn) srtBtn.disabled = !hasProj || !hasCues;
@@ -1074,7 +1283,7 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
 
   $("btnSimpleQuickTranslate")?.addEventListener("click", () => {
     const dir = $("btnSimpleQuickTranslate")?.dataset?.direction;
-    if (!dir || simpleCueJobRunning) return;
+    if (!dir || isSimpleCueJobRunning()) return;
     if (dir === "pure_written") {
       triggerPureWrittenTranslate();
     } else {
@@ -1173,6 +1382,55 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
         : SIMPLE_SIZE_PRESETS.landscape;
       if (presetMap[key]) applySimpleFontSize(presetMap[key], { isSlider: false });
     });
+  });
+
+  // Step 3 Variety Show FX controls (synced directly with Pro Mode burn options & text overlays)
+  $("btnSimpleVarietyCallouts")?.addEventListener("click", async () => {
+    if (!state.activeProject?.cues?.length || isSimpleCueJobRunning()) return;
+    const hasHighlights = state.activeProject.cues.some((c) => (c.highlights || []).length > 0);
+    const shouldAlsoHighlight = Boolean($("simpleEmphasisBoost")?.checked && !hasHighlights);
+    await triggerVarietyCallouts({ alsoHighlight: shouldAlsoHighlight });
+  });
+
+  $("btnSimpleClearVariety")?.addEventListener("click", () => {
+    clearAiVarietyCallouts();
+    syncSimpleVarietyControls();
+    updateSimpleSubtitleOverlay();
+  });
+
+  document.querySelectorAll("[data-simple-anim]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const anim = btn.dataset.simpleAnim || "none";
+      pushUndoSnapshot("切換主字幕進場動畫");
+      if ($("burnSubtitleAnim")) $("burnSubtitleAnim").value = anim;
+      scheduleSaveBurnOptions();
+      syncSimpleVarietyControls();
+      updateSimpleSubtitleOverlay();
+      if (anim !== "none") {
+        replaySimpleAnim($("simpleSubtitleOverlay"), anim);
+      } else {
+        $("simpleSubtitleOverlay")?.classList.remove("anim-enter-pop", "anim-enter-slam", "anim-enter-slide");
+      }
+      emit("overlay:update", { immediateExact: true });
+    });
+  });
+
+  $("simpleEmphasisBoost")?.addEventListener("change", async () => {
+    const enabled = Boolean($("simpleEmphasisBoost").checked);
+    pushUndoSnapshot(enabled ? "開啟重點詞放大 1.25×" : "關閉重點詞放大");
+    const scalePct = enabled ? 125 : 100;
+    if ($("burnEmphasisScale")) $("burnEmphasisScale").value = String(scalePct);
+    if ($("burnEmphasisScaleVal")) $("burnEmphasisScaleVal").textContent = `${(scalePct / 100).toFixed(2)}×`;
+    scheduleSaveBurnOptions();
+    syncSimpleVarietyControls();
+    updateSimpleSubtitleOverlay();
+    emit("overlay:update", { immediateExact: true });
+    if (enabled && state.activeProject?.cues?.length) {
+      const hasAnyHighlights = state.activeProject.cues.some((c) => (c.highlights || []).length > 0);
+      if (!hasAnyHighlights) {
+        await triggerAutoHighlight({ engineOverride: "local_llm" });
+      }
+    }
   });
 
   $("btnSimpleBurn")?.addEventListener("click", async () => {
@@ -1366,9 +1624,11 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
   on("simple:sync", () => {
     if (currentMode === "simple") syncSimpleModeUI();
   });
-  on("simple:progress", ({ show = true, progress = 0, message = "" } = {}) => {
-    setSimpleCueJobRunning(show);
-    updateSimpleProgress(progress, message, { show });
+  on("simple:progress", ({ show = true, progress = 0, message = "", projectId = state.activeProjectId } = {}) => {
+    setSimpleCueJobRunning(show, projectId);
+    if (!projectId || projectId === state.activeProjectId) {
+      updateSimpleProgress(progress, message, { show });
+    }
   });
   on("simple:toggle-playback", toggleSimplePlayback);
 

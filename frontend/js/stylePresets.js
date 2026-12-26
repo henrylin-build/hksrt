@@ -53,6 +53,8 @@ export function isPresetMatchingUI(preset) {
     Number(cur.stroke_width) === Number(p.stroke_width) &&
     Math.abs(cBg - pBg) < 0.03 &&
     (cur.karaoke_mode || "off") === (p.karaoke_mode || "off") &&
+    (cur.subtitle_animation || "none") === (p.subtitle_animation || "none") &&
+    Math.abs((cur.emphasis_scale ?? 1.0) - (p.emphasis_scale ?? 1.0)) < 0.02 &&
     Math.abs((cur.pos_x ?? 0.5) - (p.pos_x ?? 0.5)) < 0.02 &&
     Math.abs((cur.pos_y ?? 0.86) - (p.pos_y ?? 0.86)) < 0.02 &&
     Math.abs((cur.max_width_ratio ?? 0.88) - (p.max_width_ratio ?? 0.88)) < 0.02 &&

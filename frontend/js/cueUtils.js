@@ -118,6 +118,9 @@ export function renderStyledPrimaryHtml(primaryText, highlights, activeWordIdx, 
   const kColor = sanitizeHexColor(opts.karaoke_color, "#FDE047");
   const kTextColor = sanitizeHexColor(opts.karaoke_text_color, "#111827");
   const emphColor = sanitizeHexColor(opts.emphasis_color, "#FACC15");
+  const emphScale = Math.max(1.0, Math.min(1.5, Number(opts.emphasis_scale) || 1.0));
+  const scaleCss = emphScale > 1.01 ? `font-size:${emphScale.toFixed(2)}em;` : "";
+  const emphClass = emphScale > 1.01 ? ' class="ov-emphasis-word"' : "";
 
   let html = "";
   let pos = 0;
@@ -138,13 +141,13 @@ export function renderStyledPrimaryHtml(primaryText, highlights, activeWordIdx, 
     const safe = escapeHtml(tok.text);
 
     if (kMode === "pill" && isWord && myIdx === activeWordIdx) {
-      html += `<span class="ov-karaoke-pill" style="background:${kColor};color:${kTextColor};">${safe}</span>`;
+      html += `<span class="ov-karaoke-pill" style="background:${kColor};color:${kTextColor};${isEmph ? scaleCss : ""}">${safe}</span>`;
     } else if (kMode === "word" && isWord && myIdx === activeWordIdx) {
-      html += `<span style="color:${kColor};">${safe}</span>`;
+      html += `<span${isEmph ? emphClass : ""} style="color:${kColor};${isEmph ? scaleCss : ""}">${safe}</span>`;
     } else if (kMode === "fill" && isWord && myIdx <= activeWordIdx) {
-      html += `<span style="color:${kColor};">${safe}</span>`;
+      html += `<span${isEmph ? emphClass : ""} style="color:${kColor};${isEmph ? scaleCss : ""}">${safe}</span>`;
     } else if (isEmph) {
-      html += `<span style="color:${emphColor};">${safe}</span>`;
+      html += `<span${emphClass} style="color:${emphColor};${scaleCss}">${safe}</span>`;
     } else {
       html += safe;
     }
@@ -211,6 +214,30 @@ export function getStyleLabel(style, kind = "name") {
     return STYLE_NAMES[style]?.split("（")[0] || style || "";
   }
   return STYLE_NAMES[style] || STYLE_NAMES.spoken;
+}
+
+export function buildDoubleOutlineShadow(
+  innerPx,
+  innerColor = "#000000",
+  outerPx = 0,
+  outerColor = null,
+  shadowCss = "none"
+) {
+  const layers = [];
+  const innerR = Number(innerPx) || 0;
+  const outerR = outerColor && Number(outerPx) > 0 ? Number(outerPx) : 0;
+  const pushRing = (radius, color, steps = 10) => {
+    if (radius <= 0 || !color) return;
+    const r = Math.min(7.5, Math.max(0.6, radius));
+    for (let i = 0; i < steps; i++) {
+      const a = (2 * Math.PI * i) / steps;
+      layers.push(`${(Math.cos(a) * r).toFixed(2)}px ${(Math.sin(a) * r).toFixed(2)}px 0 ${color}`);
+    }
+  };
+  if (innerR > 0) pushRing(innerR, innerColor || "#000000", 8);
+  if (outerR > 0 && outerColor) pushRing(innerR + outerR, outerColor, 12);
+  if (shadowCss && shadowCss !== "none") layers.push(shadowCss);
+  return layers.length ? layers.join(", ") : "none";
 }
 
 /**

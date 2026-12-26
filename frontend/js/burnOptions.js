@@ -182,6 +182,8 @@ export function getBurnOptionsFromUI() {
     shadow_blur: Number($("burnShadowBlur")?.value ?? 6),
     emphasis_enabled: true,
     emphasis_color: $("burnEmphasisColor")?.value || "#FACC15",
+    emphasis_scale: Math.max(1.0, Math.min(1.5, Number($("burnEmphasisScale")?.value || 100) / 100)),
+    subtitle_animation: $("burnSubtitleAnim")?.value || "none",
     karaoke_mode: $("burnKaraokeMode")?.value || "off",
     karaoke_color: $("burnKaraokeColor")?.value || "#FDE047",
     karaoke_text_color: $("burnKaraokeTextColor")?.value || "#111827",
@@ -252,6 +254,14 @@ export function loadBurnOptionsIntoUI(opts, styleOverride = null) {
   }
   if ($("burnKaraokeMode")) {
     $("burnKaraokeMode").value = opts.karaoke_mode || "off";
+  }
+  if ($("burnSubtitleAnim")) {
+    $("burnSubtitleAnim").value = opts.subtitle_animation || "none";
+  }
+  if ($("burnEmphasisScale")) {
+    const scalePct = Math.round(Math.max(100, Math.min(145, (opts.emphasis_scale ?? 1.0) * 100)));
+    $("burnEmphasisScale").value = String(scalePct);
+    if ($("burnEmphasisScaleVal")) $("burnEmphasisScaleVal").textContent = `${(scalePct / 100).toFixed(2)}×`;
   }
   if ($("burnEmphasisColor")) {
     $("burnEmphasisColor").value = opts.emphasis_color || "#FACC15";
@@ -334,9 +344,13 @@ export function bindSelectControl(id, label, { refreshOverlay = false } = {}) {
   el.addEventListener("focus", () => {
     preSnap = createHistorySnapshot();
   });
+  el.addEventListener("blur", () => {
+    preSnap = null;
+  });
   el.addEventListener("change", () => {
     pushUndoSnapshot(label, preSnap);
-    preSnap = null;
+    // Keep preSnap fresh for consecutive changes while the select remains focused
+    preSnap = createHistorySnapshot();
     scheduleSaveBurnOptions();
     if (refreshOverlay) emit("overlay:update", { immediateExact: true });
   });
@@ -346,6 +360,8 @@ export function bindBurnOptionEvents() {
   on("history:applied", ({ snap }) => {
     loadBurnOptionsIntoUI(snap.burn_in_options, state.activeStyle);
     scheduleSaveBurnOptions();
+    // Emit after loadBurnOptionsIntoUI so overlay reads the restored DOM values (not stale pre-undo values)
+    emit("overlay:update", { immediateExact: true });
   });
 
   on("style:sync-font", ({ style, save = false } = {}) => {
@@ -358,7 +374,12 @@ export function bindBurnOptionEvents() {
   bindSelectControl("burnFps", "更改輸出幀率");
   bindSelectControl("burnFont", "更改字幕字體", { refreshOverlay: true });
   bindSelectControl("burnKaraokeMode", "切換逐字高亮模式", { refreshOverlay: true });
+  bindSelectControl("burnSubtitleAnim", "切換主字幕進場動畫", { refreshOverlay: false });
 
+  bindSliderControl("burnEmphasisScale", "調整重點詞放大倍率", () => {
+    const v = Number($("burnEmphasisScale").value || 100) / 100;
+    if ($("burnEmphasisScaleVal")) $("burnEmphasisScaleVal").textContent = `${v.toFixed(2)}×`;
+  });
   bindSliderControl("burnFontSize", "調整字體大小", () => { $("burnSizeVal").textContent = $("burnFontSize").value; });
   bindSliderControl("burnPosY", "調整字幕垂直位置", () => { $("burnPosYVal").textContent = $("burnPosY").value; });
   bindSliderControl("burnPosX", "調整字幕水平位置", () => { $("burnPosXVal").textContent = $("burnPosX").value; });

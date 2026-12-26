@@ -67,14 +67,30 @@ def _clear_mlx_memory_cache() -> None:
 
     gc.collect()
     try:
-        import mlx.core as mx
-
+        mx = sys.modules.get("mlx.core")
+        if mx is None:
+            return
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
         elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
             mx.metal.clear_cache()
     except Exception:
         pass
+
+
+def _release_mlx_whisper_holder() -> bool:
+    """Release mlx_whisper's module-level ModelHolder singleton if loaded."""
+    whisper_mod = sys.modules.get("mlx_whisper.transcribe")
+    if whisper_mod is not None:
+        holder = getattr(whisper_mod, "ModelHolder", None)
+        if holder is not None and (
+            getattr(holder, "model", None) is not None
+            or getattr(holder, "model_path", None) is not None
+        ):
+            holder.model = None
+            holder.model_path = None
+            return True
+    return False
 
 
 def unload_asr_models() -> None:
@@ -91,17 +107,8 @@ def unload_asr_models() -> None:
             _LOADED_QWEN_ALIGNER = None
             _LOADED_QWEN_ALIGNER_ID = None
             released = True
-    # Also release mlx_whisper's module-level ModelHolder singleton (otherwise ~3GB stays pinned in Metal RAM)
-    whisper_mod = sys.modules.get("mlx_whisper.transcribe")
-    if whisper_mod is not None:
-        holder = getattr(whisper_mod, "ModelHolder", None)
-        if holder is not None and (
-            getattr(holder, "model", None) is not None
-            or getattr(holder, "model_path", None) is not None
-        ):
-            holder.model = None
-            holder.model_path = None
-            released = True
+    if _release_mlx_whisper_holder():
+        released = True
     if released:
         _clear_mlx_memory_cache()
 
@@ -354,6 +361,9 @@ def transcribe_cantonese(
     effective_model = resolve_asr_model_for_language(model_id, source_language)
 
     if get_asr_backend(effective_model) == "qwen3_asr":
+        # Release any resident Whisper model before loading Qwen3-ASR to avoid pinning ~6GB in Metal RAM
+        if _release_mlx_whisper_holder():
+            _clear_mlx_memory_cache()
         return _transcribe_qwen3_asr(
             wav_path,
             effective_model,
@@ -364,6 +374,22 @@ def transcribe_cantonese(
             strip_trailing_punct=strip_trailing_punct,
             progress_cb=progress_cb,
         )
+
+    # Release any resident Qwen3-ASR/Aligner weights before loading MLX Whisper
+    global _LOADED_QWEN_ASR_ID, _LOADED_QWEN_ASR, _LOADED_QWEN_ALIGNER_ID, _LOADED_QWEN_ALIGNER
+    qwen_released = False
+    with _QWEN_ASR_LOCK:
+        if _LOADED_QWEN_ASR is not None:
+            _LOADED_QWEN_ASR = None
+            _LOADED_QWEN_ASR_ID = None
+            qwen_released = True
+    with _QWEN_ALIGNER_LOCK:
+        if _LOADED_QWEN_ALIGNER is not None:
+            _LOADED_QWEN_ALIGNER = None
+            _LOADED_QWEN_ALIGNER_ID = None
+            qwen_released = True
+    if qwen_released:
+        _clear_mlx_memory_cache()
 
     import mlx_whisper
 

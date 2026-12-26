@@ -15,7 +15,28 @@ from .media import (
     resolve_target_fps,
 )
 from .models import BurnInOptions, MediaInfo, SubtitleCue, TextOverlay, WordTiming, resolve_cue_lines
-from .renderer import compute_cue_word_intervals, render_subtitle_overlay_png
+from .renderer import (
+    ANIM_DURATION_SEC,
+    ANIM_KEYFRAME_BOUNDARIES,
+    compute_cue_word_intervals,
+    render_subtitle_overlay_png,
+)
+
+
+def _anim_keyframe_index(animation: str, elapsed: float) -> Optional[int]:
+    """Map elapsed time since entrance to keyframe index `0..N-1`, or `None` once settled/static."""
+    if not animation or animation == "none" or elapsed < 0.0 or elapsed >= ANIM_DURATION_SEC:
+        return None
+    for idx in range(len(ANIM_KEYFRAME_BOUNDARIES) - 1):
+        if elapsed < ANIM_KEYFRAME_BOUNDARIES[idx + 1]:
+            return idx
+    return None
+
+
+def _keyframe_midpoint(kf_idx: Optional[int]) -> Optional[float]:
+    if kf_idx is None:
+        return None
+    return (ANIM_KEYFRAME_BOUNDARIES[kf_idx] + ANIM_KEYFRAME_BOUNDARIES[kf_idx + 1]) * 0.5
 
 
 def burn_in_hardsubs(
@@ -67,10 +88,14 @@ def burn_in_hardsubs(
         ov for ov in (text_overlays or []) if ov.visible and (ov.text or "").strip()
     ]
 
+    has_sub_anim = getattr(options, "subtitle_animation", "none") != "none"
+    has_ov_anim = any(getattr(ov, "animation", "none") != "none" for ov in visible_overlays)
+
     if progress_cb:
         mode_note = "（卡拉 OK 逐字高亮）" if options.karaoke_mode != "off" else ""
+        anim_note = "（動態綜藝動畫）" if (has_sub_anim or has_ov_anim) else ""
         ov_note = f" + {len(visible_overlays)} 個額外文字圖層" if visible_overlays else ""
-        progress_cb(0.05, f"正在渲染 {len(active_cues)} 句字幕圖層{mode_note}{ov_note}...")
+        progress_cb(0.05, f"正在渲染 {len(active_cues)} 句字幕圖層{mode_note}{anim_note}{ov_note}...")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hksrt_burn_") as tmp:
@@ -81,7 +106,7 @@ def burn_in_hardsubs(
         concat_lines = ["ffconcat version 1.0"]
         last_png = blank_png
 
-        if not visible_overlays:
+        if not visible_overlays and not has_sub_anim:
             cursor = 0.0
             for idx, (s, e, p_text, sec_text, cue_hl, cue_words) in enumerate(active_cues):
                 if s > cursor + 0.005:
@@ -136,26 +161,48 @@ def burn_in_hardsubs(
                 last_png = blank_png
         else:
             # Unified timeline event-splitting: composite subtitles + freely timed extra text overlays
+            # + crisp entrance animation keyframes (6 frames over 0.26s, then 1 cached static frame)
             end_limit = duration + 0.2
-            sub_spans: list[tuple[float, float, str, str, list[str], Optional[int]]] = []
+            # Each sub span: (t0, t1, cue_start, p_text, sec_text, cue_hl, word_idx)
+            sub_spans: list[tuple[float, float, float, str, str, list[str], Optional[int]]] = []
             for s, e, p_text, sec_text, cue_hl, cue_words in active_cues:
                 if options.karaoke_mode != "off":
                     for ws, we, word_idx in compute_cue_word_intervals(p_text, s, e, cue_words):
-                        sub_spans.append((ws, we, p_text, sec_text, cue_hl, word_idx))
+                        sub_spans.append((ws, we, s, p_text, sec_text, cue_hl, word_idx))
                 else:
-                    sub_spans.append((s, e, p_text, sec_text, cue_hl, None))
+                    sub_spans.append((s, e, s, p_text, sec_text, cue_hl, None))
 
             ov_spans: list[tuple[float, float, TextOverlay]] = []
             for ov in visible_overlays:
                 os_t = max(0.0, float(ov.start))
-                oe_t = end_limit if ov.end is None else min(end_limit, max(os_t + 0.04, float(ov.end)))
-                ov_spans.append((os_t, oe_t, ov))
+                if os_t >= end_limit - 0.01:
+                    continue
+                if ov.end is None:
+                    oe_t = end_limit
+                else:
+                    raw_end = float(ov.end)
+                    if raw_end <= os_t:
+                        continue
+                    oe_t = min(end_limit, max(os_t + 0.04, raw_end))
+                if oe_t > os_t + 0.005:
+                    ov_spans.append((os_t, oe_t, ov))
 
             raw_pts = [0.0, end_limit]
-            for s, e, *_ in sub_spans:
+            for s, e, _cue_s, *_ in sub_spans:
                 raw_pts.extend([max(0.0, s), min(end_limit, e)])
-            for os_t, oe_t, _ in ov_spans:
+            if has_sub_anim:
+                for s, e, *_ in active_cues:
+                    for offset in ANIM_KEYFRAME_BOUNDARIES:
+                        pt = s + offset
+                        if s <= pt < e:
+                            raw_pts.append(min(end_limit, pt))
+            for os_t, oe_t, ov in ov_spans:
                 raw_pts.extend([os_t, oe_t])
+                if getattr(ov, "animation", "none") != "none":
+                    for offset in ANIM_KEYFRAME_BOUNDARIES:
+                        pt = os_t + offset
+                        if os_t <= pt < oe_t:
+                            raw_pts.append(min(end_limit, pt))
             raw_pts.sort()
 
             boundaries: list[float] = []
@@ -168,6 +215,7 @@ def burn_in_hardsubs(
             rendered_cache: dict[tuple, Path] = {}
             frame_counter = 0
             total_segs = max(1, len(boundaries) - 1)
+            sub_anim_name = getattr(options, "subtitle_animation", "none")
             for seg_i in range(len(boundaries) - 1):
                 t0, t1 = boundaries[seg_i], boundaries[seg_i + 1]
                 dur_seg = t1 - t0
@@ -180,20 +228,30 @@ def burn_in_hardsubs(
                     if sp[0] <= mid < sp[1]:
                         sub_match = sp
                         break
-                active_ovs = [ov for os_t, oe_t, ov in ov_spans if os_t <= mid < oe_t]
+                active_ovs = [(os_t, ov) for os_t, oe_t, ov in ov_spans if os_t <= mid < oe_t]
 
                 if sub_match is None and not active_ovs:
                     png_file = blank_png
                 else:
-                    p_txt = sub_match[2] if sub_match else ""
-                    s_txt = sub_match[3] if sub_match else ""
-                    hl_list = sub_match[4] if sub_match else []
-                    w_idx = sub_match[5] if sub_match else None
-                    cache_key = (p_txt, s_txt, tuple(hl_list), w_idx, tuple(ov.id for ov in active_ovs))
+                    p_txt = sub_match[3] if sub_match else ""
+                    s_txt = sub_match[4] if sub_match else ""
+                    hl_list = sub_match[5] if sub_match else []
+                    w_idx = sub_match[6] if sub_match else None
+                    sub_kf = _anim_keyframe_index(sub_anim_name, mid - sub_match[2]) if sub_match else None
+                    ov_kfs = tuple(
+                        (ov.id, _anim_keyframe_index(getattr(ov, "animation", "none"), mid - os_t))
+                        for os_t, ov in active_ovs
+                    )
+                    cache_key = (p_txt, s_txt, tuple(hl_list), w_idx, sub_kf, ov_kfs)
                     png_file = rendered_cache.get(cache_key)
                     if png_file is None:
                         png_file = tmp_dir / f"frame_{frame_counter:05d}.png"
                         frame_counter += 1
+                        ov_elapsed_map = {
+                            ov_id: _keyframe_midpoint(kf)
+                            for ov_id, kf in ov_kfs
+                            if kf is not None
+                        }
                         render_subtitle_overlay_png(
                             png_file,
                             width,
@@ -203,7 +261,9 @@ def burn_in_hardsubs(
                             options,
                             highlights=hl_list,
                             active_word_index=w_idx,
-                            text_overlays=active_ovs,
+                            text_overlays=[ov for _, ov in active_ovs],
+                            sub_anim_elapsed=_keyframe_midpoint(sub_kf),
+                            overlay_anim_elapsed=ov_elapsed_map or None,
                         )
                         rendered_cache[cache_key] = png_file
 
@@ -212,7 +272,7 @@ def burn_in_hardsubs(
                 last_png = png_file
 
                 if progress_cb and (seg_i % 12 == 0 or seg_i == total_segs - 1):
-                    progress_cb(0.05 + 0.25 * ((seg_i + 1) / total_segs), "渲染字幕與額外文字圖層中...")
+                    progress_cb(0.05 + 0.25 * ((seg_i + 1) / total_segs), "渲染字幕與動畫花字圖層中...")
 
         # FFmpeg concat demuxer requires repeating final file entry without duration
         concat_lines.append(f"file '{last_png.name}'")

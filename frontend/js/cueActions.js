@@ -20,6 +20,16 @@ import {
 } from "./history.js";
 import { scheduleSaveBurnOptions, syncFontForStyle } from "./burnOptions.js";
 import { clearOpenHighlightPickers, renderCueList, syncStyleButtons } from "./cueList.js";
+import { flushSaveTextOverlays } from "./overlays.js";
+
+const ACTIVE_TRANSCRIBE_STATUSES = new Set([
+  "queued",
+  "extracting",
+  "transcribing",
+  "postprocessing",
+  "proofreading",
+  "converting",
+]);
 
 export function splitCueAt(idx) {
   const cues = state.activeProject.cues;
@@ -189,6 +199,10 @@ export async function importSubtitlesFile(file) {
     toast("請先選擇或匯入一個影片／音訊項目", "err");
     return;
   }
+  if (ACTIVE_TRANSCRIBE_STATUSES.has(state.activeProject.status)) {
+    toast("項目正在進行語音辨識，請等候完成或取消後再匯入字幕檔", "err", 4500);
+    return;
+  }
   if (!file) return;
   const name = file.name || "";
   if (!/\.(srt|vtt)$/i.test(name)) {
@@ -196,19 +210,36 @@ export async function importSubtitlesFile(file) {
     return;
   }
 
+  // Cancel any pending debounced cue save so pre-import cues cannot overwrite the imported file
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  await flushSaveTextOverlays();
+
+  const projectId = state.activeProject.id;
   const beforeSnap = createHistorySnapshot();
   const fd = new FormData();
   fd.append("file", file);
   fd.append("style", "auto");
 
   try {
-    const res = await api(`/api/projects/${state.activeProject.id}/import-subtitles`, {
+    const res = await api(`/api/projects/${projectId}/import-subtitles`, {
       method: "POST",
       body: fd,
     });
+    if (state.activeProjectId !== projectId) {
+      emit("projects:reload");
+      return;
+    }
     pushUndoSnapshot("匯入字幕檔", beforeSnap);
     state.activeProject = res.project;
     state.activeStyle = res.project.active_style || "spoken";
+    state.isDirty = false;
+    clearSaveBadges();
+    if ($("quickSourceLang") && res.project.source_language) {
+      $("quickSourceLang").value = res.project.source_language;
+    }
     clearOpenHighlightPickers();
     const mi = res.project.media_info || {};
     const fpsText = mi.has_video && mi.fps ? ` · ${formatFps(mi.fps)}` : "";
@@ -312,14 +343,15 @@ export async function triggerProofread({ forceEngine = null } = {}) {
   }
 }
 
-export async function triggerAutoHighlight() {
+export async function triggerAutoHighlight({ engineOverride = null } = {}) {
   if (!state.activeProject?.cues.length) {
     toast("未有字幕可以標記重點", "err");
-    return;
+    return false;
   }
   await flushSaveCues();
+  const projectId = state.activeProject.id;
   const beforeSnap = createHistorySnapshot();
-  const engine = $("convertEngine")?.value || "local_llm";
+  const engine = engineOverride || $("convertEngine")?.value || "local_llm";
   const fieldMap = {
     spoken: "spoken_text",
     written: "written_text",
@@ -329,7 +361,7 @@ export async function triggerAutoHighlight() {
   const targetField = fieldMap[state.activeStyle] || "auto";
 
   try {
-    const res = await api(`/api/projects/${state.activeProject.id}/auto-highlight`, {
+    const res = await api(`/api/projects/${projectId}/auto-highlight`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -339,20 +371,112 @@ export async function triggerAutoHighlight() {
         max_per_cue: 2,
       }),
     });
+    if (state.activeProjectId !== projectId) return true;
     if (res.status === "completed") {
       pushUndoSnapshot("自動標記對白重點", beforeSnap);
       state.activeProject = res.project;
       renderCueList();
       emit("overlay:update", { immediateExact: true });
+      emit("simple:sync");
       toast(`已完成重點標記（共 ${res.highlighted_count} 句，可按每句 🎯 手動微調）`, "ok", 4500);
     } else {
       pushUndoSnapshot("AI 分析對白重點", beforeSnap);
-      showBanner(0.05, "已排隊使用本地 AI 分析對白重點並自動標記轉色字...");
+      const startMsg = "已排隊使用本地 AI 分析對白重點並自動標記轉色放大詞...";
+      showBanner(0.05, startMsg);
+      emit("simple:progress", { show: true, progress: 0.05, message: startMsg, projectId });
       toast("已啟動本機 MLX AI 分析對白重點，請稍候...", "info", 4500);
     }
+    return true;
   } catch (e) {
     toast(`AI 標記重點失敗：${e.message}`, "err", 6000);
+    return false;
   }
+}
+
+export async function triggerVarietyCallouts({
+  alsoHighlight = false,
+  engineOverride = null,
+  maxCallouts = 5,
+} = {}) {
+  if (!state.activeProject?.cues.length) {
+    toast("請先生成或匯入字幕，AI 先可以分析全片爆點！", "err");
+    return false;
+  }
+  await flushSaveCues();
+  await flushSaveTextOverlays();
+  const projectId = state.activeProject.id;
+  const beforeSnap = createHistorySnapshot();
+  const engine = engineOverride || "local_llm";
+  const fieldMap = {
+    spoken: "spoken_text",
+    written: "written_text",
+    english: "english_text",
+    translated: "translated_text",
+  };
+  const targetField = fieldMap[state.activeStyle] || "auto";
+
+  try {
+    const res = await api(`/api/projects/${projectId}/variety-callouts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        engine,
+        target_field: targetField,
+        llm_model: state.settings?.llm_model,
+        max_callouts: maxCallouts,
+        replace_existing_ai: true,
+        also_highlight_keywords: Boolean(alsoHighlight),
+      }),
+    });
+    if (state.activeProjectId !== projectId) return true;
+    if (res.status === "completed") {
+      pushUndoSnapshot("AI 一鍵生成綜藝花字", beforeSnap);
+      state.activeProject = res.project;
+      if (res.project.text_overlays?.length) {
+        const aiOv = res.project.text_overlays.find((o) => String(o.id || "").startsWith("ov_ai_"));
+        if (aiOv) state.selectedOverlayId = aiOv.id;
+      }
+      renderCueList();
+      emit("overlays:sync-ui");
+      emit("waveform:draw");
+      emit("overlay:update", { immediateExact: true });
+      emit("simple:sync");
+      toast(`已加入 ${res.generated_count} 個綜藝動態花字（可於時間軸自由微調）！`, "ok", 4500);
+    } else {
+      pushUndoSnapshot("AI 一鍵生成綜藝花字", beforeSnap);
+      const startMsg = "已排隊由本地 AI 睇晒全片揀高光位並生成綜藝動態花字...";
+      showBanner(0.05, startMsg);
+      emit("simple:progress", { show: true, progress: 0.05, message: startMsg, projectId });
+      toast("本地 AI 正在分析全片爆點與金句，準備加入綜藝動畫花字...", "info", 4500);
+    }
+    return true;
+  } catch (e) {
+    toast(`AI 生成綜藝花字失敗：${e.message}`, "err", 6000);
+    return false;
+  }
+}
+
+export function clearAiVarietyCallouts() {
+  if (!state.activeProject) return false;
+  const overlays = state.activeProject.text_overlays || [];
+  const remaining = overlays.filter((o) => !String(o.id || "").startsWith("ov_ai_"));
+  if (remaining.length === overlays.length) {
+    toast("目前未有 AI 自動生成嘅綜藝花字", "info");
+    return false;
+  }
+  const removedCount = overlays.length - remaining.length;
+  pushUndoSnapshot("清除 AI 綜藝花字");
+  state.activeProject.text_overlays = remaining;
+  if (!remaining.some((o) => o.id === state.selectedOverlayId)) {
+    state.selectedOverlayId = remaining[0]?.id || null;
+  }
+  emit("overlays:sync-ui");
+  emit("overlays:save");
+  emit("waveform:draw");
+  emit("overlay:update", { immediateExact: true });
+  emit("simple:sync");
+  toast(`已清除 ${removedCount} 個 AI 綜藝花字（手動文字完整保留，可按 ⌘Z 復原）`, "ok", 4000);
+  return true;
 }
 
 export function clearAllHighlights() {
@@ -401,7 +525,7 @@ export async function triggerPureWrittenTranslate() {
     pushUndoSnapshot("轉成純中文書面語（港台通用・無英文）", beforeSnap);
     const startMsg = "已排隊用本地 AI 直接轉成純中文書面語（港台通用・所有英文自動翻成中文）...";
     showBanner(0.05, startMsg);
-    emit("simple:progress", { show: true, progress: 0.05, message: startMsg });
+    emit("simple:progress", { show: true, progress: 0.05, message: startMsg, projectId: state.activeProject.id });
     toast("已啟動本機 AI 轉換成純中文書面語（免重新辨識，原廣東話字幕會完整保留）！", "info", 4500);
     return true;
   } catch (e) {
@@ -526,7 +650,7 @@ export async function triggerConversion(direction) {
       pushUndoSnapshot(labelMap[direction] || "本地 AI 轉換", beforeSnap);
       const startMsg = `已排隊使用本地 AI 模型${labelMap[direction] || "處理"}中（原字幕完整保留）...`;
       showBanner(0.05, startMsg);
-      emit("simple:progress", { show: true, progress: 0.05, message: startMsg });
+      emit("simple:progress", { show: true, progress: 0.05, message: startMsg, projectId: state.activeProject.id });
       toast(`已啟動本機 MLX AI ${labelMap[direction] || "轉換"}，無須重新辨識影片！`, "info", 4500);
     }
     return true;
@@ -543,6 +667,8 @@ export function bindCueActionEvents() {
   on("cues:convert", ({ direction }) => {
     if (direction) triggerConversion(direction);
   });
+  on("variety:generate", (opts) => triggerVarietyCallouts(opts || {}));
+  on("variety:clear", () => clearAiVarietyCallouts());
   on("history:applied", scheduleSaveCues);
 
   $("btnUndo").addEventListener("click", performUndo);

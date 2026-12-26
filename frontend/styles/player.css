@@ -239,6 +239,85 @@
   text-shadow: none !important;
 }
 
+.ov-emphasis-word {
+  display: inline-block;
+  line-height: 1.06;
+  font-weight: 800;
+  vertical-align: baseline;
+  margin: 0 0.03em;
+}
+
+/* Variety-show & subtitle entrance animations (100% synced with Pillow burn-in keyframes) */
+@keyframes hksrt-anim-pop {
+  0% {
+    opacity: 0.25;
+    transform: scale(0.45) rotate(var(--ov-rot, 0deg));
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.15) rotate(var(--ov-rot, 0deg));
+  }
+  78% {
+    opacity: 1;
+    transform: scale(0.96) rotate(var(--ov-rot, 0deg));
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(var(--ov-rot, 0deg));
+  }
+}
+
+@keyframes hksrt-anim-slam {
+  0% {
+    opacity: 0.3;
+    transform: scale(1.46) rotate(calc(var(--ov-rot, 0deg) - 2.4deg));
+  }
+  42% {
+    opacity: 1;
+    transform: scale(0.93) rotate(calc(var(--ov-rot, 0deg) + 1.8deg));
+  }
+  74% {
+    opacity: 1;
+    transform: scale(1.03) rotate(var(--ov-rot, 0deg));
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(var(--ov-rot, 0deg));
+  }
+}
+
+@keyframes hksrt-anim-slide {
+  0% {
+    opacity: 0.15;
+    transform: translateY(14px) rotate(var(--ov-rot, 0deg));
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotate(var(--ov-rot, 0deg));
+  }
+}
+
+.anim-enter-pop {
+  animation: hksrt-anim-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-enter-slam {
+  animation: hksrt-anim-slam 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-enter-slide {
+  animation: hksrt-anim-slide 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ov-variety-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--accent-hover);
+  flex-shrink: 0;
+}
+
 .pos-preset-bar {
   display: flex;
   align-items: center;

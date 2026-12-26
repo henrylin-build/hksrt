@@ -11,11 +11,13 @@ import gc
 import json
 import logging
 import re
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any, Optional, TypeVar
 
-from .config import DEFAULT_LLM_MODEL
+from .config import DEFAULT_LLM_MODEL, get_allowed_model_ids
+from .model_downloader import ModelDownloadCancelledError, ModelDownloadPausedError
 from .model_registry import ensure_model_cached
 
 logger = logging.getLogger(__name__)
@@ -33,8 +35,9 @@ _JSON_ARRAY_RE = re.compile(r"\[.*\]", flags=re.DOTALL)
 def _clear_mlx_memory_cache() -> None:
     gc.collect()
     try:
-        import mlx.core as mx
-
+        mx = sys.modules.get("mlx.core")
+        if mx is None:
+            return
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
         elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
@@ -60,11 +63,17 @@ def unload_mlx_llm() -> None:
 def get_mlx_llm(model_id: Optional[str] = None):
     """Thread-safe singleton loader for local MLX LLMs (`mlx_lm.load`)."""
     resolved_id = model_id or DEFAULT_LLM_MODEL
+    if resolved_id not in get_allowed_model_ids():
+        raise ValueError(f"不支援的本地 AI 模型：{resolved_id}")
     global _LOADED_LLM_ID, _LOADED_MODEL, _LOADED_TOKENIZER
     with _LLM_LOCK:
         if _LOADED_LLM_ID == resolved_id and _LOADED_MODEL is not None:
             return _LOADED_MODEL, _LOADED_TOKENIZER
         ensure_model_cached(resolved_id)
+        # Always free resident ASR/ForcedAligner/Whisper GPU weights before loading a local LLM
+        from .asr import unload_asr_models
+
+        unload_asr_models()
         from mlx_lm import load
 
         # Release previous model reference before loading another to protect Unified Memory
@@ -181,7 +190,24 @@ def run_batched_llm_json(
     if progress_cb and load_message:
         progress_cb(max(0.05, progress_range[0] * 0.6), load_message)
 
-    model, tokenizer = get_mlx_llm(resolved_model)
+    try:
+        model, tokenizer = get_mlx_llm(resolved_model)
+    except (ModelDownloadPausedError, ModelDownloadCancelledError):
+        raise
+    except Exception as exc:
+        logger.warning("Local MLX LLM load failed (%s); falling back to rules.", exc)
+        _clear_mlx_memory_cache()
+        err_lower = str(exc).lower()
+        if "insufficient memory" in err_lower or "outofmemory" in err_lower or "oom" in err_lower:
+            reason = "本地 AI 載入時記憶體不足（GPU OOM），已自動改用規則處理（建議改用 Qwen3-4B 或 Qwen3-ASR 1.7B）"
+        else:
+            reason = f"本地 AI 載入失敗，已自動改用規則處理（{exc}）"
+        if on_fallback:
+            on_fallback(reason)
+        out = fallback_fn(list(items))
+        if progress_cb and done_message:
+            progress_cb(1.0, done_message)
+        return out
     total = len(items)
     results: list[T] = []
     p_start, p_end = progress_range

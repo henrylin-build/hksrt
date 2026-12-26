@@ -19,12 +19,12 @@ def _get_opencc(config: str) -> OpenCC:
 
 
 # OpenCC `s2hk` maps Simplified `郁` -> `鬱`, which corrupts Hong Kong Cantonese motion verb `郁`
-# (e.g. 跑得郁, 唔郁, 郁一郁, 郁手, 郁唔到) while real `鬱` words (憂鬱, 抑鬱, 鬱悶, 鬱金香) must stay `鬱`.
+# (e.g. 跑得郁, 唔郁, 郁一郁, 郁手, 郁唔到) while real `鬱` words (憂鬱, 抑鬱, 抑鬱咗, 鬱悶, 鬱金香) must stay `鬱`.
 _CANTONESE_YUK_BEFORE_RE = re.compile(
-    r"((?:跑得|行得|推得|拉得|搬得|拎得|抬得|轉得|開得|帶得|跑唔|行唔|推唔|拉唔|搬唔|拎唔|照樣|繼續|完全唔|[唔咪冇仲點照一]))鬱"
+    r"((?:跑得|行得|推得|拉得|搬得|拎得|抬得|轉得|開得|帶得|跑唔|行唔|推唔|拉唔|搬唔|拎唔|照樣|繼續|完全唔|[唔咪冇仲點照一]))鬱(?!悶|結|金|蔥|蒼)"
 )
 _CANTONESE_YUK_AFTER_RE = re.compile(
-    r"鬱(?=(?:得|唔到|手|身|動|一[郁鬱]|下|吓|親|到|咗|緊|啲|嚟|去|過|晒|曬))"
+    r"(?<![抑憂沉陰濃芬])鬱(?=(?:得|唔到|手|身|動|一[郁鬱]|下|吓|親|到|咗|緊|啲|嚟|去|過|晒|曬))(?!悶|結|金|蔥|蒼)"
 )
 
 

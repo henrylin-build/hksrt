@@ -14,6 +14,21 @@ import { getBurnOptionsFromUI, scheduleSaveBurnOptions } from "./burnOptions.js"
 import { getActiveTextOverlaysAt, renderExtraTextHandles } from "./overlays.js";
 
 let lastPreviewContentKey = null;
+let lastAnimatedProCueId = null;
+let animPulseTimer = null;
+
+function clearElementEntranceAnim(el) {
+  el?.classList.remove("anim-enter-pop", "anim-enter-slam", "anim-enter-slide");
+}
+
+function triggerElementEntranceAnim(el, animName) {
+  if (!el) return;
+  clearElementEntranceAnim(el);
+  if (!animName || animName === "none") return;
+  void el.offsetWidth;
+  el.classList.add(`anim-enter-${animName}`);
+  el.addEventListener("animationend", () => clearElementEntranceAnim(el), { once: true });
+}
 
 function cancelPendingExactPreview() {
   if (state.previewTimer) {
@@ -147,8 +162,9 @@ function requestExactPreviewPng(
   ]);
   const exactImg = $("exactOverlayImg");
 
-  // Already displaying this exact PNG — do nothing (prevents redundant repaints/flicker)
+  // Already displaying this exact PNG — cancel any stale in-flight request for another key and stop
   if (state.lastPreviewKey === key && !exactImg.classList.contains("hidden")) {
+    cancelPendingExactPreview();
     return;
   }
   // Identical request already scheduled or in flight — don't abort & restart it
@@ -332,7 +348,26 @@ export function updateSubtitleOverlay({ immediateExact = false } = {}) {
     $("overlaySecondary").textContent = secondary;
     $("overlaySecondary").classList.toggle("hidden", !secondary);
     handle.classList.remove("hidden");
+
+    const isPlayingNow = !$("videoPlayer").paused;
+    const subAnim = opts.subtitle_animation || "none";
+    if (subAnim === "none") {
+      lastAnimatedProCueId = null;
+      clearElementEntranceAnim(box);
+    } else if (isPlayingNow) {
+      if (cue.id !== lastAnimatedProCueId) {
+        lastAnimatedProCueId = cue.id;
+        triggerElementEntranceAnim(box, subAnim);
+      }
+    } else {
+      lastAnimatedProCueId = null;
+      if (!animPulseTimer) {
+        clearElementEntranceAnim(box);
+      }
+    }
   } else {
+    lastAnimatedProCueId = null;
+    clearElementEntranceAnim(box);
     handle.classList.add("hidden");
     handle.classList.remove("exact-active");
   }
@@ -366,6 +401,40 @@ export function initSubtitleDragging() {
   on("stage:layout", layoutSubtitleStage);
   on("overlay:update", (opts) => updateSubtitleOverlay(opts || {}));
   on("history:applied", () => updateSubtitleOverlay({ immediateExact: true }));
+
+  const runPausedAnimPulse = (targetEl, anim) => {
+    if (animPulseTimer) {
+      clearTimeout(animPulseTimer);
+      animPulseTimer = null;
+    }
+    const exactImg = $("exactOverlayImg");
+    if (!targetEl || !anim || anim === "none") {
+      clearElementEntranceAnim(targetEl);
+      updateSubtitleOverlay({ immediateExact: true });
+      return;
+    }
+    cancelPendingExactPreview();
+    if (exactImg) exactImg.classList.add("hidden");
+    setExactOverlayHandlesActive(false);
+    triggerElementEntranceAnim(targetEl, anim);
+    animPulseTimer = setTimeout(() => {
+      animPulseTimer = null;
+      clearElementEntranceAnim(targetEl);
+      if ($("videoPlayer")?.paused) {
+        updateSubtitleOverlay({ immediateExact: true });
+      }
+    }, 320);
+  };
+
+  // Play an instant live preview pulse when the user switches main subtitle or overlay entrance animation while paused
+  $("burnSubtitleAnim")?.addEventListener("change", () => {
+    runPausedAnimPulse($("subtitleOverlayBox"), $("burnSubtitleAnim").value || "none");
+  });
+  on("overlay:pulse-extra", ({ overlayId, anim } = {}) => {
+    if (!overlayId) return;
+    const box = document.querySelector(`.extra-text-handle[data-overlay-id="${CSS.escape(overlayId)}"] .extra-text-box`);
+    runPausedAnimPulse(box, anim);
+  });
 
   const handle = $("subtitleDragHandle");
   const stage = $("subtitleStage");

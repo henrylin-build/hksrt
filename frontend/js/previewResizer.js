@@ -61,12 +61,16 @@ export function createPreviewResizer({
   handleEl.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    try {
+      handleEl.focus({ preventScroll: true });
+    } catch (_) {}
     const startH = wrapEl.getBoundingClientRect().height;
     dragState = {
       pointerId: e.pointerId,
       startY: e.clientY,
       startH,
       lastH: Math.round(startH),
+      moved: false,
     };
     handleEl.setPointerCapture(e.pointerId);
     handleEl.classList.add("resizing");
@@ -80,6 +84,8 @@ export function createPreviewResizer({
   handleEl.addEventListener("pointermove", (e) => {
     if (!dragState || e.pointerId !== dragState.pointerId) return;
     e.preventDefault();
+    if (!dragState.moved && Math.abs(e.clientY - dragState.startY) < 2) return;
+    dragState.moved = true;
     const nextH = applyHeight(dragState.startH + (e.clientY - dragState.startY));
     dragState.lastH = nextH;
     if (badgeEl) badgeEl.textContent = `${nextH}px`;
@@ -87,13 +93,15 @@ export function createPreviewResizer({
 
   const endResize = (e) => {
     if (!dragState || (e.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
-    const finalH = dragState.lastH;
+    const { lastH: finalH, moved } = dragState;
     dragState = null;
     handleEl.classList.remove("resizing");
     document.body.style.cursor = "";
     if (badgeEl) badgeEl.classList.add("hidden");
-    applyHeight(finalH, { persist: true });
-    if (onCommit) onCommit(finalH);
+    if (moved) {
+      applyHeight(finalH, { persist: true });
+      if (onCommit) onCommit(finalH);
+    }
   };
 
   handleEl.addEventListener("pointerup", endResize);

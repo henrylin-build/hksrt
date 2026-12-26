@@ -1,0 +1,69 @@
+name: "🐛 回報問題 / Bug Report"
+description: "遇到閃退、辨識異常、字幕預覽或 MP4 燒錄問題？喺度話我知，我會盡快跟進。"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "多謝你幫手測試 HKSRT！填寫以下基本資料可以幫我極速重現同修復問題。"
+
+  - type: dropdown
+    id: mac_chip
+    attributes:
+      label: "你部 Mac 晶片型號"
+      options:
+        - "Apple M1 / M1 Pro / M1 Max"
+        - "Apple M2 / M2 Pro / M2 Max"
+        - "Apple M3 / M3 Pro / M3 Max"
+        - "Apple M4 / M4 Pro / M4 Max"
+        - "Apple M5"
+        - "其他"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mac_ram
+    attributes:
+      label: "統一記憶體 (RAM)"
+      options:
+        - "8 GB"
+        - "16 GB"
+        - "24 GB"
+        - "32 GB / 36 GB"
+        - "48 GB 或以上"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: "出現問題嘅介面模式"
+      options:
+        - "⚡ 簡易模式 (Simple Mode)"
+        - "🎛️ 進階模式 (Pro Mode)"
+        - "兩邊都有 / 應用程式啟動失敗"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "HKSRT 版本與 macOS 版本"
+      placeholder: "例如：HKSRT v1.0.0 (.dmg) · macOS 15.2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: "發生咗咩問題 & 重現步驟"
+      description: "請簡單寫下你撳咗邊幾個掣、影片大概長度／比例（9:16 定 16:9），以及見到咩錯誤提示。"
+      placeholder: "1. 上傳一條 9:16 加速短片...\n2. 按「一鍵生成字幕」...\n3. 出現錯誤訊息..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "截圖或補充資料（選填）"
+      description: "可直接拖拉截圖到呢個框入面。"

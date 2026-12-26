@@ -16,7 +16,7 @@ import {
 } from "./js/state.js";
 import { on } from "./js/bus.js";
 import { updateUndoRedoButtons } from "./js/history.js";
-import { loadWaveform, resetTimelineView } from "./js/waveform.js";
+import { drawWaveform, loadWaveform, resetTimelineView } from "./js/waveform.js";
 import { clearPreviewCache, layoutSubtitleStage, updateSubtitleOverlay } from "./js/overlay.js";
 import { applyVolumeState, bindPlayerEvents } from "./js/player.js";
 import { bindGlobalShortcuts } from "./js/shortcuts.js";
@@ -187,22 +187,43 @@ const CUE_JOB_SSE_CONFIG = {
     updateActiveStyle: false,
     toastDuration: 4500,
   },
+  variety_progress: {
+    defaultUpdatedFields: [],
+    updateActiveStyle: false,
+    syncOverlays: true,
+    toastDuration: 5000,
+    onCompleted: () => {
+      const ovs = state.activeProject?.text_overlays || [];
+      const firstAi = ovs.find((o) => String(o.id || "").startsWith("ov_ai_"));
+      if (firstAi) state.selectedOverlayId = firstAi.id;
+      renderTextOverlayList();
+      renderTextOverlayEditor();
+      syncBurnButtonDisabled();
+      drawWaveform();
+    },
+  },
 };
 
 async function handleCueJobProgress(data, cfg) {
+  // Always track per-project running state BEFORE early-returning on inactive projects
+  if (data.status === "running") {
+    setSimpleCueJobRunning(true, data.project_id);
+  } else if (data.status === "completed" || data.status === "failed") {
+    setSimpleCueJobRunning(false, data.project_id);
+  }
+
   if (state.activeProjectId !== data.project_id) return;
   if (data.status === "running") {
     showBanner(data.progress, data.message);
-    setSimpleCueJobRunning(true);
     updateSimpleProgress(data.progress, data.message, { show: true });
   } else if (data.status === "completed") {
     hideBanner();
-    setSimpleCueJobRunning(false);
     updateSimpleProgress(1, "", { show: false });
     try {
       await syncServerProjectPreservingEdits(data.project_id, {
-        updatedFields: data.updated_fields || cfg.defaultUpdatedFields,
+        updatedFields: data.updated_fields ?? cfg.defaultUpdatedFields,
         updateActiveStyle: cfg.updateActiveStyle,
+        syncOverlays: Boolean(cfg.syncOverlays),
       });
       if (cfg.onCompleted) cfg.onCompleted(data);
       const hasWarn = Array.isArray(data.warnings) && data.warnings.length > 0;
@@ -212,7 +233,6 @@ async function handleCueJobProgress(data, cfg) {
     }
   } else if (data.status === "failed") {
     hideBanner();
-    setSimpleCueJobRunning(false);
     updateSimpleProgress(0, "", { show: false });
     toast(data.message, "err", 6000);
   }
@@ -545,7 +565,7 @@ function renderProjectList() {
 
 async function syncServerProjectPreservingEdits(
   projectId,
-  { updatedFields = null, updateActiveStyle = false } = {}
+  { updatedFields = null, updateActiveStyle = false, syncOverlays = false } = {}
 ) {
   const fresh = await api(`/api/projects/${projectId}`);
   if (state.activeProjectId !== projectId) return;
@@ -553,30 +573,45 @@ async function syncServerProjectPreservingEdits(
   if (
     state.isDirty &&
     state.activeProject &&
-    Array.isArray(updatedFields) &&
-    updatedFields.length > 0
+    Array.isArray(updatedFields)
   ) {
-    const byId = new Map((fresh.cues || []).map((c) => [c.id, c]));
-    state.activeProject.cues.forEach((cur) => {
-      const src = byId.get(cur.id);
-      if (!src) return;
-      updatedFields.forEach((f) => {
-        if (f === "english_text" && updatedFields.length > 1 && (cur.english_text || "").trim()) {
-          return;
-        }
-        cur[f] = src[f];
+    if (updatedFields.length > 0) {
+      const byId = new Map((fresh.cues || []).map((c) => [c.id, c]));
+      state.activeProject.cues.forEach((cur) => {
+        const src = byId.get(cur.id);
+        if (!src) return;
+        updatedFields.forEach((f) => {
+          if (f === "english_text" && updatedFields.length > 1 && (cur.english_text || "").trim()) {
+            return;
+          }
+          cur[f] = src[f];
+        });
       });
-    });
+    }
     state.activeProject.translated_language = fresh.translated_language || state.activeProject.translated_language;
     state.activeProject.proofread_changes = fresh.proofread_changes || [];
     state.activeProject.hardsub_outputs = fresh.hardsub_outputs || state.activeProject.hardsub_outputs;
+    if (syncOverlays || !state.overlaySaveTimer) {
+      state.activeProject.text_overlays = fresh.text_overlays || [];
+    }
+    if (fresh.burn_in_options) {
+      state.activeProject.burn_in_options = {
+        ...(state.activeProject.burn_in_options || {}),
+        emphasis_enabled: fresh.burn_in_options.emphasis_enabled,
+      };
+    }
     if (updateActiveStyle && fresh.active_style) {
       state.activeStyle = fresh.active_style;
       state.activeProject.active_style = fresh.active_style;
     }
     await flushSaveCues();
   } else {
+    const keepLocalOverlays = !syncOverlays && Boolean(state.overlaySaveTimer) && state.activeProject?.text_overlays;
+    const savedLocalOverlays = keepLocalOverlays ? state.activeProject.text_overlays : null;
     state.activeProject = fresh;
+    if (savedLocalOverlays) {
+      state.activeProject.text_overlays = savedLocalOverlays;
+    }
     if (updateActiveStyle && fresh.active_style) {
       state.activeStyle = fresh.active_style;
     }
@@ -811,6 +846,7 @@ function bindProjectEvents() {
     }
 
     state.historyByProject.delete(id);
+    setSimpleCueJobRunning(false, id);
     state.activeProject = null;
     state.activeProjectId = null;
     state.activeCueId = null;

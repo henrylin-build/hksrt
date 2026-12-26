@@ -37,6 +37,7 @@ from .storage import (
     save_project,
     update_project_if_exists,
 )
+from .variety import generate_variety_callouts, merge_variety_overlays
 
 
 def _merge_cue_field_updates(
@@ -172,6 +173,27 @@ class BatchQueueManager:
             "max_per_cue": max_per_cue,
         })
 
+    def enqueue_variety_callouts(
+        self,
+        project_id: str,
+        engine: str = "local_llm",
+        target_field: str = "auto",
+        llm_model: Optional[str] = None,
+        max_callouts: int = 5,
+        replace_existing_ai: bool = True,
+        also_highlight_keywords: bool = False,
+    ) -> None:
+        self._task_queue.put({
+            "kind": "variety_callouts",
+            "project_id": project_id,
+            "engine": engine,
+            "target_field": target_field,
+            "llm_model": llm_model,
+            "max_callouts": max_callouts,
+            "replace_existing_ai": replace_existing_ai,
+            "also_highlight_keywords": also_highlight_keywords,
+        })
+
     def enqueue_proofread(
         self,
         project_id: str,
@@ -268,6 +290,8 @@ class BatchQueueManager:
                     self._handle_translate(task)
                 elif kind == "highlight":
                     self._handle_highlight(task)
+                elif kind == "variety_callouts":
+                    self._handle_variety_callouts(task)
                 elif kind == "burn_in":
                     self._handle_burn_in(task)
             except Exception as exc:
@@ -345,22 +369,6 @@ class BatchQueueManager:
             asr_tempo = 0.85 if project.fast_speech_mode else 1.0
             slow_wav_path = project_dir(project_id) / "audio_16k_slow.wav"
             asr_wav_path = wav_path
-            if project.fast_speech_mode:
-                if not _persist_progress(
-                    JobStatus.EXTRACTING,
-                    0.11,
-                    "已啟用加速影片補償：正產生 0.85× 慢速辨識音軌...",
-                ):
-                    return
-                asr_wav_path = extract_slowed_audio_wav(wav_path, slow_wav_path, tempo=asr_tempo)
-
-            speed_tag = "（0.85× 快語速補償）" if project.fast_speech_mode else ""
-            if not _persist_progress(
-                JobStatus.TRANSCRIBING,
-                0.15,
-                f"正在用 {project.asr_model} 進行{lang_label}語音辨識{speed_tag}...",
-            ):
-                return
 
             def on_asr_progress(pct: float, msg: str) -> None:
                 _persist_progress(progress=0.15 + 0.52 * pct, stage_message=msg)
@@ -368,6 +376,23 @@ class BatchQueueManager:
             is_en_source = project.source_language == "en"
             asr_target = "english" if is_en_source else ("written" if project.target_style in ("written", "written_en") else "spoken")
             try:
+                if project.fast_speech_mode:
+                    if not _persist_progress(
+                        JobStatus.EXTRACTING,
+                        0.11,
+                        "已啟用加速影片補償：正產生 0.85× 慢速辨識音軌...",
+                    ):
+                        return
+                    asr_wav_path = extract_slowed_audio_wav(wav_path, slow_wav_path, tempo=asr_tempo)
+
+                speed_tag = "（0.85× 快語速補償）" if project.fast_speech_mode else ""
+                if not _persist_progress(
+                    JobStatus.TRANSCRIBING,
+                    0.15,
+                    f"正在用 {project.asr_model} 進行{lang_label}語音辨識{speed_tag}...",
+                ):
+                    return
+
                 cues = transcribe_cantonese(
                     asr_wav_path,
                     model_id=project.asr_model,
@@ -454,6 +479,8 @@ class BatchQueueManager:
                     for w in proofread_warnings:
                         if w not in fallback_notes:
                             fallback_notes.append(w)
+                except (ModelDownloadPausedError, ModelDownloadCancelledError):
+                    raise
                 except Exception:
                     if project.proofread_engine == "local_llm":
                         fallback_notes.append("AI 校對暫不可用，已自動改用規則校對")
@@ -545,6 +572,8 @@ class BatchQueueManager:
                                 strip_trailing_punct=project.strip_trailing_punct,
                                 progress_cb=_make_conv_cb(0.84, 0.07),
                             )
+                        except (ModelDownloadPausedError, ModelDownloadCancelledError):
+                            raise
                         except Exception:
                             if project.convert_engine == "local_llm":
                                 fallback_notes.append("AI 風格轉換暫不可用，已自動改用規則轉換")
@@ -942,6 +971,7 @@ class BatchQueueManager:
         max_per_cue = int(task.get("max_per_cue", 2))
 
         def _compute(project: Project, on_prog: Callable[[float, str], None]) -> dict[str, Any]:
+            hl_warnings: list[str] = []
             new_cues, hl_count = highlight_cues(
                 project.cues,
                 engine=engine,
@@ -950,17 +980,22 @@ class BatchQueueManager:
                 llm_model=llm_model,
                 max_per_cue=max_per_cue,
                 progress_cb=on_prog,
+                warnings_out=hl_warnings,
             )
 
             def _apply_meta(latest: Project) -> None:
                 latest.burn_in_options.emphasis_enabled = True
 
+            warn_note = f" · ⚠️ {'；'.join(hl_warnings)}" if hl_warnings else ""
             return {
                 "computed_cues": new_cues,
                 "updated_fields": {"highlights"},
                 "apply_meta": _apply_meta,
-                "done_message": f"AI 重點分析完成！已標記 {hl_count} 句重點字幕（可逐詞微調）",
-                "extra_payload": lambda _latest: {"highlighted_count": hl_count},
+                "done_message": f"AI 重點分析完成！已標記 {hl_count} 句重點字幕（可逐詞微調）{warn_note}",
+                "extra_payload": lambda _latest: {
+                    "highlighted_count": hl_count,
+                    "warnings": hl_warnings,
+                },
             }
 
         self._run_cue_mutation_task(
@@ -968,6 +1003,86 @@ class BatchQueueManager:
             event_name="highlight_progress",
             start_message="開始用本地 AI 分析對白重點關鍵詞...",
             fail_prefix="AI 重點分析失敗",
+            compute_fn=_compute,
+        )
+
+    def _handle_variety_callouts(self, task: dict[str, Any]) -> None:
+        project_id = task["project_id"]
+        engine = task.get("engine", "local_llm")
+        target_field = task.get("target_field", "auto")
+        llm_model = task.get("llm_model") or load_settings().llm_model
+        max_callouts = int(task.get("max_callouts", 5))
+        replace_existing_ai = bool(task.get("replace_existing_ai", True))
+        also_highlight = bool(task.get("also_highlight_keywords", False))
+
+        def _compute(project: Project, on_prog: Callable[[float, str], None]) -> dict[str, Any]:
+            unload_asr_models()
+            warnings: list[str] = []
+            computed_cues = list(project.cues)
+            hl_count = 0
+            if also_highlight:
+                computed_cues, hl_count = highlight_cues(
+                    computed_cues,
+                    engine=engine,
+                    target_field=target_field,
+                    source_language=project.source_language,
+                    llm_model=llm_model,
+                    max_per_cue=2,
+                    progress_cb=lambda pct, msg: on_prog(pct * 0.45, msg),
+                    warnings_out=warnings,
+                )
+
+            base_pct = 0.48 if also_highlight else 0.05
+            span_pct = 0.50 if also_highlight else 0.90
+            generated = generate_variety_callouts(
+                computed_cues,
+                engine=engine,
+                target_field=target_field,
+                source_language=project.source_language,
+                llm_model=llm_model,
+                media_info=project.media_info,
+                max_callouts=max_callouts,
+                progress_cb=lambda pct, msg: on_prog(base_pct + pct * span_pct, msg),
+                warnings_out=warnings,
+            )
+
+            actual_added = {"count": len(generated)}
+
+            def _apply_meta(latest: Project) -> None:
+                kept_count = (
+                    sum(1 for ov in latest.text_overlays if not ov.id.startswith("ov_ai_"))
+                    if replace_existing_ai
+                    else len(latest.text_overlays)
+                )
+                latest.text_overlays = merge_variety_overlays(
+                    latest.text_overlays,
+                    generated,
+                    replace_existing_ai=replace_existing_ai,
+                )
+                actual_added["count"] = max(0, len(latest.text_overlays) - kept_count)
+                if also_highlight:
+                    latest.burn_in_options.emphasis_enabled = True
+
+            hl_note = f" 並標記 {hl_count} 句重點詞" if (also_highlight and hl_count) else ""
+            warn_note = f" · ⚠️ {'；'.join(warnings)}" if warnings else ""
+            return {
+                "computed_cues": computed_cues,
+                "updated_fields": {"highlights"} if also_highlight else set(),
+                "apply_meta": _apply_meta,
+                "done_message": f"AI 綜藝花字完成！已自動加入 {len(generated)} 個動態花字{hl_note}{warn_note}",
+                "extra_payload": lambda latest: {
+                    "generated_count": actual_added["count"],
+                    "highlighted_count": hl_count,
+                    "overlay_count": len(latest.text_overlays),
+                    "warnings": warnings,
+                },
+            }
+
+        self._run_cue_mutation_task(
+            project_id=project_id,
+            event_name="variety_progress",
+            start_message="開始由本地 AI 分析全片爆點並生成綜藝動態花字...",
+            fail_prefix="AI 綜藝花字生成失敗",
             compute_fn=_compute,
         )
 

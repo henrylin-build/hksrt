@@ -23,6 +23,7 @@ from ..storage import (
     load_style_presets,
     project_dir,
     save_project,
+    update_project_if_exists,
     upsert_style_preset,
 )
 from .deps import content_disposition, get_project_or_404, queue_manager, safe_filename
@@ -77,18 +78,24 @@ def remove_style_preset(preset_id: str):
 
 @router.put("/api/projects/{project_id}/text-overlays", response_model=list[TextOverlay])
 def save_text_overlays(project_id: str, body: UpdateTextOverlaysRequest):
-    proj = get_project_or_404(project_id)
-    proj.text_overlays = body.text_overlays
-    save_project(proj)
-    return proj.text_overlays
+    updated = update_project_if_exists(
+        project_id,
+        lambda proj: setattr(proj, "text_overlays", body.text_overlays),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="找不到此項目")
+    return updated.text_overlays
 
 
 @router.put("/api/projects/{project_id}/burn-options", response_model=BurnInOptions)
 def save_burn_options(project_id: str, options: BurnInOptions):
-    proj = get_project_or_404(project_id)
-    proj.burn_in_options = options
-    save_project(proj)
-    return proj.burn_in_options
+    updated = update_project_if_exists(
+        project_id,
+        lambda proj: setattr(proj, "burn_in_options", options),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="找不到此項目")
+    return updated.burn_in_options
 
 
 @router.post("/api/projects/{project_id}/subtitle-preview")

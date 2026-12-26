@@ -2,7 +2,20 @@
 
 import { $, api, escapeHtml, formatTime, parseTimeInput, state, toast } from "./state.js";
 import { emit, on } from "./bus.js";
+import { buildDoubleOutlineShadow } from "./cueUtils.js";
 import { createHistorySnapshot, pushUndoSnapshot, recordSliderBurst, recordTypingBurst, resetEditBursts } from "./history.js";
+
+const VARIETY_MOOD_ICONS = {
+  burst: "🔥",
+  punchline: "😂",
+  info: "💡",
+  warn: "⚠️",
+};
+const ANIM_LABELS = {
+  pop: "彈跳",
+  slam: "重擊",
+  slide: "滑入",
+};
 
 export const MAX_TEXT_OVERLAYS = 30;
 
@@ -156,6 +169,11 @@ export function addTextOverlayPreset(kind = "custom") {
     text_color: "#FFFFFF",
     stroke_color: "#000000",
     stroke_width: 3,
+    outer_stroke_color: null,
+    outer_stroke_width: 0,
+    rotation: 0,
+    animation: "none",
+    variety_preset: null,
     bg_enabled: true,
     bg_color: "#000000",
     bg_opacity: 0.62,
@@ -211,12 +229,15 @@ export function renderTextOverlayList() {
   const badge = $("overlayCountBadge");
   if (badge) badge.textContent = String(list.length);
 
+  const hasAiVariety = list.some((o) => String(o.id || "").startsWith("ov_ai_"));
+  $("btnClearAiVariety")?.classList.toggle("hidden", !hasAiVariety);
+
   const wrap = $("textOverlayList");
   if (!wrap) return;
   wrap.innerHTML = "";
 
   if (!list.length) {
-    wrap.innerHTML = `<div class="muted" style="font-size:12px;">未有額外文字圖層。按上方按鈕即可喺影片任意位置加標題、水印或限時註解，直接拖拉移動。</div>`;
+    wrap.innerHTML = `<div class="muted" style="font-size:12px;">未有額外文字圖層。按上方「✨ AI 一鍵生成綜藝花字」或手動新增，直接拖拉移動與調時間。</div>`;
     return;
   }
 
@@ -224,14 +245,19 @@ export function renderTextOverlayList() {
   list.forEach((ov, idx) => {
     const chip = document.createElement("div");
     chip.className = `ov-layer-chip ${ov.id === sel?.id ? "active" : ""} ${!ov.visible ? "ov-hidden-layer" : ""}`;
+    const moodIcon = ov.variety_preset ? `${VARIETY_MOOD_ICONS[ov.variety_preset] || "✨"} ` : "";
     const snippet = (ov.text || "").trim().replace(/\n/g, " ") || `文字圖層 #${idx + 1}`;
+    const animTag = ov.animation && ov.animation !== "none"
+      ? `<span class="ov-variety-tag">${escapeHtml(ANIM_LABELS[ov.animation] || ov.animation)}</span>`
+      : "";
     const timingLabel = ov.end === null || ov.end === undefined
       ? "全程"
       : `${formatTime(ov.start)}–${formatTime(ov.end)}`;
 
     chip.innerHTML = `
       <button type="button" class="ov-eye-btn" title="${ov.visible ? "暫時隱藏" : "顯示圖層"}">${ov.visible ? "👁" : "🚫"}</button>
-      <span class="ov-chip-text" title="${escapeHtml(snippet)}">${escapeHtml(snippet)}</span>
+      <span class="ov-chip-text" title="${escapeHtml(snippet)}">${escapeHtml(moodIcon + snippet)}</span>
+      ${animTag}
       <span class="ov-chip-time mono">${escapeHtml(timingLabel)}</span>
       <button type="button" class="ov-del-btn" title="刪除此文字圖層">×</button>
     `;
@@ -322,6 +348,15 @@ export function renderTextOverlayEditor() {
   if ($("ovStrokeWidth")) $("ovStrokeWidth").value = sw;
   if ($("ovStrokeWidthVal")) $("ovStrokeWidthVal").textContent = String(sw);
 
+  const osw = ov.outer_stroke_width ?? 0;
+  if ($("ovOuterStrokeWidth")) $("ovOuterStrokeWidth").value = osw;
+  if ($("ovOuterStrokeWidthVal")) $("ovOuterStrokeWidthVal").textContent = String(osw);
+  if ($("ovOuterStrokeColor")) $("ovOuterStrokeColor").value = ov.outer_stroke_color || "#FFFFFF";
+  if ($("ovAnimation")) $("ovAnimation").value = ov.animation || "none";
+  const rot = Number(ov.rotation || 0);
+  if ($("ovRotation")) $("ovRotation").value = String(rot);
+  if ($("ovRotationVal")) $("ovRotationVal").textContent = String(rot);
+
   if ($("ovShadowEnabled")) $("ovShadowEnabled").checked = ov.shadow_enabled !== false;
 }
 
@@ -352,7 +387,9 @@ export function renderExtraTextHandles(activeOverlays, dispW, dispH, { isExactAc
 
   activeOverlays.forEach((ov) => {
     let handle = layer.querySelector(`.extra-text-handle[data-overlay-id="${CSS.escape(ov.id)}"]`);
+    let isFreshEntry = false;
     if (!handle) {
+      isFreshEntry = true;
       handle = document.createElement("div");
       handle.className = "extra-text-handle";
       handle.dataset.overlayId = ov.id;
@@ -380,17 +417,50 @@ export function renderExtraTextHandles(activeOverlays, dispW, dispH, { isExactAc
     handle.classList.toggle("dragging", isDraggingThis);
     handle.classList.toggle("exact-active", isExactActive && !state.draggingOverlayId && !state.isDraggingSubtitle);
 
+    const rot = Number(ov.rotation || 0);
+    const strokePx = (ov.stroke_width || 0) * scale;
+    const outerPx = ov.outer_stroke_color && (ov.outer_stroke_width || 0) > 0
+      ? ov.outer_stroke_width * scale
+      : 0;
+    const dropShadowCss = ov.shadow_enabled !== false
+      ? `${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round((ov.shadow_blur || 6) * scale))}px rgba(0,0,0,${Number(ov.shadow_opacity ?? 0.72).toFixed(2)})`
+      : "none";
+
     box.textContent = (ov.text || "").trim();
     box.style.fontSize = `${fontPx.toFixed(1)}px`;
+    box.style.fontWeight = outerPx > 0 ? "800" : "600";
     box.style.color = ov.text_color || "#FFFFFF";
     box.style.padding = `${padY.toFixed(1)}px ${padX.toFixed(1)}px`;
     box.style.borderRadius = `${radius.toFixed(1)}px`;
     box.style.background = ov.bg_enabled && (ov.bg_opacity ?? 0.62) > 0
       ? hexToRgbaCss(ov.bg_color || "#000000", Number(ov.bg_opacity ?? 0.62))
       : "transparent";
-    box.style.textShadow = ov.shadow_enabled !== false
-      ? `${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round(4 * scale))}px ${Math.max(1, Math.round((ov.shadow_blur || 6) * scale))}px rgba(0,0,0,${Number(ov.shadow_opacity ?? 0.72).toFixed(2)})`
-      : "none";
+    box.style.textShadow = buildDoubleOutlineShadow(
+      strokePx,
+      ov.stroke_color || "#000000",
+      outerPx,
+      ov.outer_stroke_color || null,
+      dropShadowCss
+    );
+    box.style.setProperty("--ov-rot", `${rot}deg`);
+    box.style.transform = `rotate(${rot}deg)`;
+
+    const anim = ov.animation || "none";
+    const isPlaying = Boolean($("videoPlayer") && !$("videoPlayer").paused);
+    const clearBoxAnim = () => {
+      box.classList.remove("anim-enter-pop", "anim-enter-slam", "anim-enter-slide");
+    };
+    if (anim === "none") {
+      clearBoxAnim();
+    } else if (isFreshEntry && isPlaying) {
+      clearBoxAnim();
+      void box.offsetWidth;
+      box.classList.add(`anim-enter-${anim}`);
+      box.addEventListener("animationend", clearBoxAnim, { once: true });
+    } else if (!isPlaying && isExactActive) {
+      // Ensure filled CSS keyframe opacity:1 never overrides .exact-active opacity:0
+      clearBoxAnim();
+    }
   });
 }
 
@@ -494,6 +564,12 @@ export function bindOverlayEvents() {
     scheduleSaveTextOverlays();
   });
 
+  $("btnAiVarietyCallouts")?.addEventListener("click", () => {
+    emit("variety:generate", { alsoHighlight: false });
+  });
+  $("btnClearAiVariety")?.addEventListener("click", () => {
+    emit("variety:clear");
+  });
   $("btnQuickAddText")?.addEventListener("click", () => addTextOverlayPreset("title"));
   $("btnAddOverlayCustom")?.addEventListener("click", () => addTextOverlayPreset("custom"));
   $("btnAddOverlayTitle")?.addEventListener("click", () => addTextOverlayPreset("title"));
@@ -636,9 +712,34 @@ export function bindOverlayEvents() {
     ov.stroke_width = Number(v);
     if ($("ovStrokeWidthVal")) $("ovStrokeWidthVal").textContent = String(v);
   });
+  bindOvSlider("ovOuterStrokeWidth", "調整外層描邊粗幼", (ov, v) => {
+    const num = Number(v) || 0;
+    ov.outer_stroke_width = num;
+    if (num > 0 && !ov.outer_stroke_color) {
+      ov.outer_stroke_color = $("ovOuterStrokeColor")?.value || "#FFFFFF";
+    }
+    if ($("ovOuterStrokeWidthVal")) $("ovOuterStrokeWidthVal").textContent = String(num);
+  });
+  bindOvSlider("ovOuterStrokeColor", "調整外層描邊顏色", (ov, v) => {
+    ov.outer_stroke_color = v;
+  });
+  bindOvSlider("ovRotation", "調整額外文字角度", (ov, v) => {
+    ov.rotation = Number(v) || 0;
+    if ($("ovRotationVal")) $("ovRotationVal").textContent = String(ov.rotation);
+  });
   bindOvSlider("ovTextColor", "調整額外文字顏色", (ov, v) => { ov.text_color = v; });
   bindOvSlider("ovBgColor", "調整額外文字底框顏色", (ov, v) => { ov.bg_color = v; });
   bindOvSlider("ovStrokeColor", "調整額外文字描邊顏色", (ov, v) => { ov.stroke_color = v; });
+
+  $("ovAnimation")?.addEventListener("change", () => {
+    const ov = getSelectedOverlay();
+    if (!ov) return;
+    pushUndoSnapshot("切換額外文字進場動畫");
+    ov.animation = $("ovAnimation").value || "none";
+    renderTextOverlayList();
+    scheduleSaveTextOverlays();
+    emit("overlay:pulse-extra", { overlayId: ov.id, anim: ov.animation });
+  });
 
   $("ovFont")?.addEventListener("change", () => {
     const ov = getSelectedOverlay();

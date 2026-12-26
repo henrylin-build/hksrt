@@ -146,22 +146,62 @@ hiddenimports = [
     "scipy.io.wavfile",
 ]
 
-for subpkg in (
-    "backend",
-    "mlx.nn",
-    "mlx.optimizers",
-    "mlx_lm.models",
+def _discover_submodules_from_fs(search_root: Path, pkg_name: str) -> list[str]:
+    """Walk .py files on disk without importing the package (avoids Metal GPU crashes in headless/SSH builds)."""
+    pkg_dir = search_root / Path(*pkg_name.split("."))
+    if not pkg_dir.is_dir():
+        return []
+    found: list[str] = [pkg_name]
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(search_root).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            mod = ".".join(parts)
+            if mod not in found:
+                found.append(mod)
+    return found
+
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Discover backend & MLX submodules via filesystem walk (immune to headless Metal import failures)
+_fs_subpkg_targets = [
+    (ROOT, "backend"),
+    (venv_sp, "mlx.nn"),
+    (venv_sp, "mlx.optimizers"),
+    (venv_sp, "mlx_lm.models"),
+    (venv_sp, "mlx_lm.tool_parsers"),
+    (venv_sp, "mlx_lm.chat_templates"),
+    (venv_sp, "mlx_lm.kernels"),
+    (venv_sp, "mlx_lm.processors"),
+    (venv_sp, "mlx_lm.quant"),
+    (venv_sp, "mlx_lm.tuner"),
+    (venv_sp, "mlx_whisper"),
+    (venv_sp, "mlx_audio.stt.models.qwen3_asr"),
+    (venv_sp, "mlx_audio.stt.models.qwen3_forced_aligner"),
+    (venv_sp, "mlx_audio.stt.models.whisper"),
+    (venv_sp, "mlx_audio.stt.models.base"),
+]
+for _root, _pkg in _fs_subpkg_targets:
+    hiddenimports += _discover_submodules_from_fs(_root, _pkg)
+
+for _required_mod in (
+    "backend.variety",
+    "mlx_lm.models.qwen3",
     "mlx_lm.tool_parsers",
-    "mlx_lm.chat_templates",
-    "mlx_lm.kernels",
-    "mlx_lm.processors",
-    "mlx_lm.quant",
-    "mlx_lm.tuner",
     "mlx_whisper",
     "mlx_audio.stt.models.qwen3_asr",
     "mlx_audio.stt.models.qwen3_forced_aligner",
-    "mlx_audio.stt.models.whisper",
-    "mlx_audio.stt.models.base",
+):
+    if _required_mod not in hiddenimports:
+        raise SystemExit(f"FATAL: packaging/hksrt.spec missing required hiddenimport: {_required_mod}")
+
+for subpkg in (
     "transformers.models.qwen2",
     "transformers.models.qwen3",
     "transformers.models.qwen2_5_vl",
@@ -174,7 +214,7 @@ for subpkg in (
     try:
         hiddenimports += collect_submodules(subpkg)
     except Exception:
-        pass
+        hiddenimports += _discover_submodules_from_fs(venv_sp, subpkg)
 
 # Exclude heavy unused dev/PyTorch packages to keep HKSRT.app lean and fast
 excludes = [

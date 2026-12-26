@@ -137,6 +137,7 @@ def extract_slowed_audio_wav(input_path: Path, out_wav_path: Path, tempo: float 
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
+        out_wav_path.unlink(missing_ok=True)
         raise RuntimeError(f"慢速音軌產生失敗：{proc.stderr[-400:]}")
     return out_wav_path
 

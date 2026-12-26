@@ -145,6 +145,7 @@ def highlight_cues(
     llm_model: Optional[str] = None,
     max_per_cue: int = 2,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    warnings_out: Optional[list[str]] = None,
 ) -> tuple[list[SubtitleCue], int]:
     """Analyze subtitle dialogue and attach focal keyword highlights to each cue.
 
@@ -176,6 +177,10 @@ def highlight_cues(
                 f"只輸出長度為 {len(batch)} 的二維 JSON 陣列：\n{user_content}"
             )
 
+        def _record_warning(msg: str) -> None:
+            if warnings_out is not None and msg and msg not in warnings_out:
+                warnings_out.append(msg)
+
         results = run_batched_llm_json(
             texts,
             model_id=model_id,
@@ -193,6 +198,7 @@ def highlight_cues(
             load_message=f"載入本地 AI 重點分析模型：{model_id} ...",
             batch_message_fn=lambda done, total: f"本地 AI 正在分析對白重點 ({done}/{total})...",
             progress_range=(0.15, 0.95),
+            on_fallback=_record_warning,
         )
 
     updated: list[SubtitleCue] = []

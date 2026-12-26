@@ -611,6 +611,99 @@
   color: var(--accent-hover);
 }
 
+/* Simple Mode Variety FX Panel */
+.simple-variety-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.05);
+  border: 1px solid rgba(245, 158, 11, 0.22);
+}
+
+.simple-variety-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.simple-variety-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--accent-hover);
+}
+
+.simple-variety-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.simple-variety-cta {
+  flex: 1;
+  justify-content: center;
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--accent-hover);
+  font-weight: 700;
+}
+
+.simple-variety-cta:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: var(--accent);
+  color: #fef3c7;
+}
+
+.simple-anim-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.simple-sub-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.simple-anim-pills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.simple-emphasis-toggle {
+  padding: 7px 9px;
+  font-size: 12px;
+}
+
+.simple-extra-text-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.simple-extra-text-wrap {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  pointer-events: none;
+}
+
+.simple-extra-text-box {
+  text-align: center;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  word-break: break-word;
+  transform: rotate(var(--ov-rot, 0deg));
+}
+
 .simple-preview-head-meta {
   display: flex;
   align-items: center;
@@ -712,7 +805,7 @@
   position: absolute;
   left: 50%;
   top: 86%;
-  transform: translate(-50%, -50%);
+  translate: -50% -50%;
   box-sizing: border-box;
   width: max-content;
   max-width: 88%;
