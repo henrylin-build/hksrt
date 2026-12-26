@@ -708,6 +708,10 @@
               ✨ 一鍵生成字幕
             </button>
 
+            <button id="btnSimpleImportSubtitles" type="button" class="btn btn-ghost btn-sm simple-import-btn" disabled title="直接匯入現有 .SRT 或 .VTT 字幕檔，免重新辨識即可套樣式及燒錄 MP4">
+              ⬆ 已有字幕檔？匯入 .SRT / .VTT
+            </button>
+
             <div id="simpleProgressBox" class="simple-progress-box hidden">
               <div class="simple-progress-top">
                 <span id="simpleProgressMsg">處理中...</span>
@@ -798,6 +802,20 @@
               </div>
             </div>
 
+            <!-- Draggable Preview Height Resize Handle (Simple Mode) -->
+            <div
+              id="simplePlayerResizeHandle"
+              class="player-resize-handle simple-resize-handle"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="拖拉調整影片預覽高度"
+              tabindex="0"
+              title="上下拖拉調整影片預覽高度 · 雙擊重設預設高度"
+            >
+              <span class="player-resize-grip" aria-hidden="true"></span>
+              <span id="simplePlayerResizeBadge" class="player-resize-badge mono hidden"></span>
+            </div>
+
             <div class="simple-seek-wrap">
               <input
                 id="simpleSeekBar"
@@ -823,7 +841,7 @@
             </div>
 
             <div id="simpleCueList" class="simple-cue-list">
-              <div class="empty-hint">完成第 2 步「一鍵生成字幕」後，所有對白會列喺呢度，邊句有錯字直接撳入去改就得！</div>
+              <div class="empty-hint">完成第 2 步「一鍵生成字幕」，或直接匯入／拖放 .SRT / .VTT 字幕檔入嚟，邊句有錯字直接撳入去改就得！</div>
             </div>
 
             <div class="simple-pro-banner">

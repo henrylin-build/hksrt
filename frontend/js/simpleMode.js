@@ -18,7 +18,13 @@ import {
 } from "./cueUtils.js";
 import { getBurnOptionsFromUI, scheduleSaveBurnOptions, syncFontForStyle } from "./burnOptions.js";
 import { applyStylePreset, isPresetMatchingUI } from "./stylePresets.js";
-import { flushSaveCues, scheduleSaveCues, triggerConversion, triggerPureWrittenTranslate } from "./cueActions.js";
+import {
+  flushSaveCues,
+  importSubtitlesFile,
+  scheduleSaveCues,
+  triggerConversion,
+  triggerPureWrittenTranslate,
+} from "./cueActions.js";
 import { startBurnIn } from "./burnQueue.js";
 import {
   createHistorySnapshot,
@@ -27,8 +33,10 @@ import {
   recordTypingBurst,
   resetEditBursts,
 } from "./history.js";
+import { createPreviewResizer } from "./previewResizer.js";
 
 const UI_MODE_STORAGE_KEY = "hksrt_ui_mode";
+const SIMPLE_PREVIEW_HEIGHT_KEY = "hksrt_simple_preview_height";
 const BUSY_STATUSES = new Set([
   "queued",
   "extracting",
@@ -907,6 +915,10 @@ export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
       trBtn.textContent = "✨ 一鍵生成字幕";
     }
   }
+  const impBtn = $("btnSimpleImportSubtitles");
+  if (impBtn) {
+    impBtn.disabled = !hasProj || isBusy || simpleCueJobRunning;
+  }
   syncSimpleQuickTranslateBtn(proj, isBusy);
   renderSimpleModelDownloadBox();
 
@@ -1069,6 +1081,40 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
       triggerConversion(dir);
     }
   });
+
+  $("btnSimpleImportSubtitles")?.addEventListener("click", () => {
+    if (!state.activeProject) {
+      toast("請先喺第 1 步放入影片／音訊", "err");
+      return;
+    }
+    $("subtitleImportInput")?.click();
+  });
+
+  const simpleCueListEl = $("simpleCueList");
+  if (simpleCueListEl) {
+    ["dragenter", "dragover"].forEach((ev) => {
+      simpleCueListEl.addEventListener(ev, (e) => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        e.preventDefault();
+        simpleCueListEl.classList.add("drag-over");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      simpleCueListEl.addEventListener(ev, () => {
+        simpleCueListEl.classList.remove("drag-over");
+      });
+    });
+    simpleCueListEl.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      if (!/\.(srt|vtt)$/i.test(file.name || "")) {
+        toast("呢度只支援拖入 .srt 或 .vtt 字幕檔，影片請拖去第 1 步", "info");
+        return;
+      }
+      await importSubtitlesFile(file);
+    });
+  }
 
   $("btnSimpleTranscribe")?.addEventListener("click", () => {
     const simpleStyle = getSimpleStyleValue();
@@ -1268,6 +1314,26 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
   });
 
   const playerBox = $("simplePlayerBox");
+  const simpleResizer = createPreviewResizer({
+    wrapEl: playerBox,
+    handleEl: $("simplePlayerResizeHandle"),
+    badgeEl: $("simplePlayerResizeBadge"),
+    storageKey: SIMPLE_PREVIEW_HEIGHT_KEY,
+    minHeight: 160,
+    maxHeightFn: () => Math.max(520, Math.round(window.innerHeight * 0.8)),
+    onResize: () => {
+      layoutSimpleSubtitleStage();
+      updateSimpleSubtitleOverlay();
+    },
+    onCommit: () => {
+      layoutSimpleSubtitleStage();
+      updateSimpleSubtitleOverlay();
+    },
+    onReset: () => {
+      layoutSimpleSubtitleStage();
+      updateSimpleSubtitleOverlay();
+    },
+  });
   if (playerBox && typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver(() => {
       if (currentMode === "simple") {
@@ -1279,6 +1345,10 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
   }
   window.addEventListener("resize", () => {
     if (currentMode === "simple") {
+      if (simpleResizer && playerBox?.classList.contains("custom-height")) {
+        const curH = parseInt(playerBox.style.height, 10);
+        if (Number.isFinite(curH)) simpleResizer.applyHeight(curH);
+      }
       layoutSimpleSubtitleStage();
       updateSimpleSubtitleOverlay();
     }

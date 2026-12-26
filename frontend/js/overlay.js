@@ -13,6 +13,8 @@ import { pushUndoSnapshot } from "./history.js";
 import { getBurnOptionsFromUI, scheduleSaveBurnOptions } from "./burnOptions.js";
 import { getActiveTextOverlaysAt, renderExtraTextHandles } from "./overlays.js";
 
+let lastPreviewContentKey = null;
+
 function cancelPendingExactPreview() {
   if (state.previewTimer) {
     clearTimeout(state.previewTimer);
@@ -38,6 +40,7 @@ export function clearPreviewCache() {
   });
   state.previewCache.clear();
   state.lastPreviewKey = null;
+  lastPreviewContentKey = null;
 }
 
 export function layoutSubtitleStage() {
@@ -92,6 +95,34 @@ function setExactOverlayHandlesActive(active) {
   });
 }
 
+function swapExactPreviewImage(exactImg, url, key, contentKey) {
+  const preloader = new Image();
+  preloader.src = url;
+  const commit = () => {
+    const video = $("videoPlayer");
+    if (
+      state.pendingPreviewKey !== key ||
+      state.isDraggingSubtitle ||
+      state.draggingOverlayId ||
+      (video && !video.paused) ||
+      !$("toggleOverlay")?.checked
+    ) {
+      return;
+    }
+    if (exactImg.src !== url) exactImg.src = url;
+    exactImg.classList.remove("hidden");
+    setExactOverlayHandlesActive(true);
+    state.lastPreviewKey = key;
+    lastPreviewContentKey = contentKey;
+  };
+  if (typeof preloader.decode === "function") {
+    preloader.decode().then(commit, commit);
+  } else {
+    preloader.onload = commit;
+    preloader.onerror = commit;
+  }
+}
+
 function requestExactPreviewPng(
   primary,
   secondary,
@@ -108,7 +139,22 @@ function requestExactPreviewPng(
     return;
   }
   const key = JSON.stringify([state.activeProject.id, primary, secondary, highlights, activeWordIndex, textOverlays, opts]);
+  const contentKey = JSON.stringify([
+    state.activeProject.id,
+    primary,
+    secondary,
+    (textOverlays || []).map((o) => [o.id, o.text]),
+  ]);
   const exactImg = $("exactOverlayImg");
+
+  // Already displaying this exact PNG — do nothing (prevents redundant repaints/flicker)
+  if (state.lastPreviewKey === key && !exactImg.classList.contains("hidden")) {
+    return;
+  }
+  // Identical request already scheduled or in flight — don't abort & restart it
+  if (state.pendingPreviewKey === key && (state.previewTimer || state.previewAbort)) {
+    return;
+  }
 
   cancelPendingExactPreview();
   state.pendingPreviewKey = key;
@@ -118,21 +164,32 @@ function requestExactPreviewPng(
     // Refresh LRU recency
     state.previewCache.delete(key);
     state.previewCache.set(key, cachedUrl);
-    exactImg.src = cachedUrl;
-    exactImg.classList.remove("hidden");
-    setExactOverlayHandlesActive(true);
-    state.lastPreviewKey = key;
+    swapExactPreviewImage(exactImg, cachedUrl, key, contentKey);
     return;
   }
 
-  if (state.lastPreviewKey !== key) {
+  // Only fall back to CSS while fetching if cue text/overlays actually changed.
+  // When only font/style/slider changed on the same paused cue, keep the previous exact PNG
+  // on screen until the new PNG finishes decoding — eliminating CSS <-> PNG jump/flicker!
+  const sameContentVisible =
+    lastPreviewContentKey === contentKey && !exactImg.classList.contains("hidden");
+  if (!sameContentVisible && state.lastPreviewKey !== key) {
     exactImg.classList.add("hidden");
     setExactOverlayHandlesActive(false);
   }
 
   const runFetch = async () => {
     state.previewTimer = null;
-    if (state.pendingPreviewKey !== key || state.isDraggingSubtitle || state.draggingOverlayId || !state.activeProject) return;
+    const video = $("videoPlayer");
+    if (
+      state.pendingPreviewKey !== key ||
+      state.isDraggingSubtitle ||
+      state.draggingOverlayId ||
+      (video && !video.paused) ||
+      !state.activeProject
+    ) {
+      return;
+    }
     const ctrl = new AbortController();
     state.previewAbort = ctrl;
     try {
@@ -161,26 +218,16 @@ function requestExactPreviewPng(
         }
       }
       state.previewCache.set(key, objUrl);
-      const isNowPlayingKaraoke = !$("videoPlayer").paused && getBurnOptionsFromUI().karaoke_mode !== "off";
-      if (
-        state.pendingPreviewKey === key &&
-        !state.isDraggingSubtitle &&
-        !state.draggingOverlayId &&
-        !isNowPlayingKaraoke &&
-        $("toggleOverlay").checked
-      ) {
-        exactImg.src = objUrl;
-        exactImg.classList.remove("hidden");
-        setExactOverlayHandlesActive(true);
-        state.lastPreviewKey = key;
-      }
-    } catch (_) {}
+      swapExactPreviewImage(exactImg, objUrl, key, contentKey);
+    } catch (_) {} finally {
+      if (state.previewAbort === ctrl) state.previewAbort = null;
+    }
   };
 
   if (immediate) {
     runFetch();
   } else {
-    state.previewTimer = setTimeout(runFetch, 95);
+    state.previewTimer = setTimeout(runFetch, 70);
   }
 }
 
@@ -290,14 +337,18 @@ export function updateSubtitleOverlay({ immediateExact = false } = {}) {
     handle.classList.remove("exact-active");
   }
 
-  const isPlayingKaraoke = !$("videoPlayer").paused && hasSubText && opts.karaoke_mode !== "off";
-  const isInteractiveCss = state.isDraggingSubtitle || Boolean(state.draggingOverlayId) || isPlayingKaraoke;
+  // During live playback or interactive drag, stay on instant 60fps CSS overlay so cues
+  // never twitch/jump ~150ms after appearing when swapping from CSS to a Pillow PNG.
+  // When paused (or on font/style edits while paused), render the pixel-exact Pillow PNG.
+  const isPlaying = !$("videoPlayer").paused;
+  const isInteractiveCss = state.isDraggingSubtitle || Boolean(state.draggingOverlayId) || isPlaying;
   renderExtraTextHandles(activeOverlays, dispW, dispH, { isExactActive: !isInteractiveCss && !exactImg.classList.contains("hidden") });
 
   if (isInteractiveCss) {
     cancelPendingExactPreview();
     exactImg.classList.add("hidden");
     setExactOverlayHandlesActive(false);
+    lastPreviewContentKey = null;
   } else {
     requestExactPreviewPng(
       primary,

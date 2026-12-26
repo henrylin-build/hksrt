@@ -225,6 +225,7 @@ export async function importSubtitlesFile(file) {
     if (fontSwitched) scheduleSaveBurnOptions();
     emit("overlay:update", { immediateExact: true });
     emit("projects:reload");
+    emit("simple:sync");
 
     const styleLabel = STYLE_NAMES[res.detected_style] || res.detected_style;
     toast(`已匯入 ${res.imported_count} 句字幕（${styleLabel}，可按 ⌘Z 復原）`, "ok", 4500);

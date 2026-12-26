@@ -427,6 +427,19 @@
   border-radius: var(--radius-md);
 }
 
+.simple-import-btn {
+  width: 100%;
+  justify-content: center;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.simple-import-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-hover);
+  background: rgba(245, 158, 11, 0.08);
+}
+
 .simple-offline-note {
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -668,6 +681,16 @@
   height: clamp(240px, 42vh, 380px);
 }
 
+.simple-player-box.custom-height {
+  transition: none;
+  max-height: none;
+}
+
+.simple-resize-handle {
+  margin: -6px 0 -4px;
+  border-radius: var(--radius-sm);
+}
+
 .simple-video-el {
   width: 100%;
   height: 100%;
@@ -798,6 +821,13 @@
   flex-direction: column;
   gap: 7px;
   padding-right: 4px;
+  border-radius: var(--radius-md);
+  transition: outline-color 0.14s ease, background 0.14s ease;
+}
+
+.simple-cue-list.drag-over {
+  outline: 1.5px dashed var(--accent);
+  background: rgba(245, 158, 11, 0.08);
 }
 
 .simple-cue-row {

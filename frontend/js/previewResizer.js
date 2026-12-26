@@ -10,6 +10,117 @@ export function getPreviewMaxHeight() {
   return Math.max(460, Math.round(window.innerHeight * 0.78));
 }
 
+export function createPreviewResizer({
+  wrapEl,
+  handleEl,
+  badgeEl = null,
+  storageKey,
+  minHeight = PREVIEW_MIN_HEIGHT,
+  maxHeightFn = getPreviewMaxHeight,
+  onResize = null,
+  onCommit = null,
+  onReset = null,
+} = {}) {
+  if (!wrapEl || !handleEl) return null;
+
+  const applyHeight = (px, { persist = false } = {}) => {
+    const clamped = Math.round(Math.max(minHeight, Math.min(maxHeightFn(), px)));
+    wrapEl.classList.add("custom-height");
+    wrapEl.style.height = `${clamped}px`;
+    if (persist && storageKey) {
+      try {
+        localStorage.setItem(storageKey, String(clamped));
+      } catch (_) {}
+    }
+    if (onResize) onResize(clamped);
+    return clamped;
+  };
+
+  const resetHeight = () => {
+    wrapEl.classList.remove("custom-height");
+    wrapEl.style.height = "";
+    if (storageKey) {
+      try {
+        localStorage.removeItem(storageKey);
+      } catch (_) {}
+    }
+    if (onReset) onReset();
+  };
+
+  if (storageKey) {
+    try {
+      const saved = Number(localStorage.getItem(storageKey));
+      if (Number.isFinite(saved) && saved >= minHeight) {
+        applyHeight(saved);
+      }
+    } catch (_) {}
+  }
+
+  let dragState = null;
+
+  handleEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startH = wrapEl.getBoundingClientRect().height;
+    dragState = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startH,
+      lastH: Math.round(startH),
+    };
+    handleEl.setPointerCapture(e.pointerId);
+    handleEl.classList.add("resizing");
+    document.body.style.cursor = "row-resize";
+    if (badgeEl) {
+      badgeEl.textContent = `${Math.round(startH)}px`;
+      badgeEl.classList.remove("hidden");
+    }
+  });
+
+  handleEl.addEventListener("pointermove", (e) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    e.preventDefault();
+    const nextH = applyHeight(dragState.startH + (e.clientY - dragState.startY));
+    dragState.lastH = nextH;
+    if (badgeEl) badgeEl.textContent = `${nextH}px`;
+  });
+
+  const endResize = (e) => {
+    if (!dragState || (e.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
+    const finalH = dragState.lastH;
+    dragState = null;
+    handleEl.classList.remove("resizing");
+    document.body.style.cursor = "";
+    if (badgeEl) badgeEl.classList.add("hidden");
+    applyHeight(finalH, { persist: true });
+    if (onCommit) onCommit(finalH);
+  };
+
+  handleEl.addEventListener("pointerup", endResize);
+  handleEl.addEventListener("pointercancel", endResize);
+
+  handleEl.addEventListener("dblclick", () => {
+    resetHeight();
+    toast("已重設影片預覽框高度", "info", 2000);
+  });
+
+  handleEl.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const curH = wrapEl.getBoundingClientRect().height;
+      const delta = e.key === "ArrowDown" ? 28 : -28;
+      const nextH = applyHeight(curH + delta, { persist: true });
+      if (onCommit) onCommit(nextH);
+    } else if (e.key === "Enter" || e.key === "0") {
+      e.preventDefault();
+      resetHeight();
+      toast("已重設影片預覽框高度", "info", 2000);
+    }
+  });
+
+  return { applyHeight, resetHeight };
+}
+
 export function applyCustomPreviewHeight(px, { persist = false } = {}) {
   const wrap = $("playerWrap") || document.querySelector(".player-wrap");
   if (!wrap) return null;
@@ -41,77 +152,23 @@ export function initPreviewResizer() {
   const wrap = $("playerWrap") || document.querySelector(".player-wrap");
   const handle = $("playerResizeHandle");
   const badge = $("playerResizeBadge");
-  if (!wrap || !handle) return;
-
-  try {
-    const saved = Number(localStorage.getItem(PREVIEW_HEIGHT_STORAGE_KEY));
-    if (Number.isFinite(saved) && saved >= PREVIEW_MIN_HEIGHT) {
-      applyCustomPreviewHeight(saved);
-    }
-  } catch (_) {}
-
-  let dragState = null;
-
-  handle.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const startH = wrap.getBoundingClientRect().height;
-    dragState = {
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      startH,
-      lastH: Math.round(startH),
-    };
-    handle.setPointerCapture(e.pointerId);
-    handle.classList.add("resizing");
-    document.body.style.cursor = "row-resize";
-    if (badge) {
-      badge.textContent = `${Math.round(startH)}px`;
-      badge.classList.remove("hidden");
-    }
-  });
-
-  handle.addEventListener("pointermove", (e) => {
-    if (!dragState || e.pointerId !== dragState.pointerId) return;
-    e.preventDefault();
-    const nextH = applyCustomPreviewHeight(dragState.startH + (e.clientY - dragState.startY));
-    if (nextH !== null) {
-      dragState.lastH = nextH;
-      if (badge) badge.textContent = `${nextH}px`;
+  createPreviewResizer({
+    wrapEl: wrap,
+    handleEl: handle,
+    badgeEl: badge,
+    storageKey: PREVIEW_HEIGHT_STORAGE_KEY,
+    minHeight: PREVIEW_MIN_HEIGHT,
+    maxHeightFn: getPreviewMaxHeight,
+    onResize: () => {
+      emit("stage:layout");
       emit("overlay:update");
-    }
-  });
-
-  const endResize = (e) => {
-    if (!dragState || (e.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
-    const finalH = dragState.lastH;
-    dragState = null;
-    handle.classList.remove("resizing");
-    document.body.style.cursor = "";
-    if (badge) badge.classList.add("hidden");
-    applyCustomPreviewHeight(finalH, { persist: true });
-    emit("overlay:update", { immediateExact: true });
-  };
-
-  handle.addEventListener("pointerup", endResize);
-  handle.addEventListener("pointercancel", endResize);
-
-  handle.addEventListener("dblclick", () => {
-    resetPreviewHeight();
-    toast("已重設影片預覽框高度", "info", 2000);
-  });
-
-  handle.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-      e.preventDefault();
-      const curH = wrap.getBoundingClientRect().height;
-      const delta = e.key === "ArrowDown" ? 28 : -28;
-      applyCustomPreviewHeight(curH + delta, { persist: true });
+    },
+    onCommit: () => {
       emit("overlay:update", { immediateExact: true });
-    } else if (e.key === "Enter" || e.key === "0") {
-      e.preventDefault();
-      resetPreviewHeight();
-      toast("已重設影片預覽框高度", "info", 2000);
-    }
+    },
+    onReset: () => {
+      emit("stage:layout");
+      emit("overlay:update", { immediateExact: true });
+    },
   });
 }
