@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import site
+import sys
 
 from PyInstaller.utils.hooks import (
     collect_data_files,
