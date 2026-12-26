@@ -90,6 +90,10 @@
               <option value="local_llm">本地 AI 模型 (MLX LLM)</option>
             </select>
           </div>
+          <label class="option-check-row" title="若影片曾加速剪接（1.2×–1.5×）或講話極快，辨識前自動慢速 0.85× 聽清字詞並自動還原原片時間軸">
+            <input id="quickFastSpeech" type="checkbox" />
+            <span>⚡ 加速片／快語速補償（0.85× 慢聽）</span>
+          </label>
         </div>
 
         <!-- Project List -->
@@ -685,6 +689,11 @@
                 <button type="button" class="simple-choice-btn simple-choice-btn-wide" data-simple-style="pure_written">📝 純中文書面語（港台通用・無中英夾雜）</button>
               </div>
             </div>
+
+            <label class="simple-toggle-row" title="如果條片剪接時加快咗速度（例如 1.2×–1.5×）或講嘢好快，剔選呢個會自動幫 AI 放慢少少聽清每粒字，並精準還原原片時間軸">
+              <input id="simpleFastSpeech" type="checkbox" />
+              <span>⚡ 條片有加速／講嘢好快（自動放慢精準辨識）</span>
+            </label>
 
             <details class="simple-script-details">
               <summary>📄 有預先寫好嘅稿？（選填，貼入嚟幫 AI 專有名詞零錯字）</summary>

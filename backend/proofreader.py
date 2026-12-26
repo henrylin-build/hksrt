@@ -184,13 +184,19 @@ def _build_proofread_system_prompt(
         )
 
     return (
-        "你係一位專業香港廣東話影片字幕校對員，專門檢查語音辨識（ASR）轉錄後嘅字幕，修正同音錯別字、多字漏字同中英夾雜拼寫錯誤。\n"
-        "常見粵語同音誤辨例子：「約會員→約會完」、「附約→赴約」、「十幾萬遊覽嘅Post→十幾萬瀏覽嘅Post」、「證明自己嘅優料→證明自己有料」、「唔以為係有火花→誤以為係有火花」、「Thread上面→Threads上面」。\n"
+        "你係一位專業香港廣東話影片字幕校對員，專門檢查語音辨識（ASR）轉錄後嘅字幕（包括加速短片或快語速引起嘅粵語同音／近音誤辨），修正錯別字、語境唔通順嘅誤聽詞同中英夾雜拼寫錯誤。\n"
+        "請先通讀成組字幕理解全片主題，再逐句捉出語音辨識聽錯嘅字詞。\n"
+        "常見粵語同音／快語速誤辨例子：\n"
+        "- 「廣東話節目／中英文節目」→「廣東話字幕／中英文字幕」（講緊剪片／上字幕主題時）\n"
+        "- 「假體制」→「簡體字」、「出比啲網站」→「出面啲網站」、「下咗完」→「下載完」\n"
+        "- 「八極／八吉／十六極 RAM」→「8GB／16GB RAM」、「capcut / cap cut」→「CapCut」\n"
+        "- 「我措到」→「我燥到」、「跑得喐／跑得鬱」→「跑得郁」（粵語郁動用「郁」，切勿寫「鬱」）\n"
+        "- 「約會員→約會完」、「附約→赴約」、「遊覽嘅Post→瀏覽嘅Post」、「證明自己嘅優料→證明自己有料」、「唔以為→誤以為」、「Thread上面→Threads上面」、「一系→一係」。\n"
         "嚴格規則：\n"
-        "1. 根據上下文語意，只修正明顯嘅錯別字、同音誤字、英文拼寫錯誤或唔通順嘅漏字。\n"
+        "1. 根據全片主題同前後句語境，積極修正明顯嘅同音誤字、近音聽錯、語意唔通順嘅詞語、英文品牌／科技詞拼寫與大小寫（如 CapCut、Mac、RAM、8GB、iPhone、Threads、YouTube）。\n"
         f"{style_rule}\n"
-        "3. 如果原句已經正確自然，請原封不動保留，切勿隨意重寫、縮減或添加內容。\n"
-        "4. 使用香港繁體字及香港慣用語，保留中英夾雜。\n"
+        "3. 如果原句已經正確自然，請原封不動保留，切勿隨意重寫句式、縮減意思或無中生有。\n"
+        "4. 使用香港繁體字及香港慣用語，保留中英夾雜（粵語「郁動」一律用「郁」，如「跑得郁」「唔郁」）。\n"
         "5. 輸入係 JSON 字串陣列，請嚴格回傳相同長度、相同順序嘅 JSON 字串陣列（只輸出 JSON，不要 Markdown 代碼塊或任何解釋）。"
         f"{hints}"
         f"{script_section_zh}"
@@ -207,6 +213,7 @@ def proofread_cues(
     reference_script: Optional[str] = None,
     strip_trailing_punct: bool = False,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    warnings_out: Optional[list[str]] = None,
 ) -> tuple[list[SubtitleCue], list[dict]]:
     """Proofread subtitle cues (Cantonese spoken/written and/or English) and return `(updated_cues, changes_log)`."""
     if not cues:
@@ -370,12 +377,16 @@ def proofread_cues(
                             )
                 return out
 
+            def _record_warning(msg: str) -> None:
+                if warnings_out is not None and msg and msg not in warnings_out:
+                    warnings_out.append(msg)
+
             corrected = run_batched_llm_json(
                 baseline,
                 model_id=model_id,
                 system_prompt=sys_prompt,
                 build_user_prompt=_build_user_prompt,
-                batch_size=28,
+                batch_size=36,
                 max_tokens_fn=lambda batch: max(256, sum(len(s) for s in batch) * 3 + 180),
                 parse_fn=extract_json_string_list,
                 fallback_fn=lambda batch: list(batch),
@@ -384,6 +395,7 @@ def proofread_cues(
                 load_message=f"載入本地 AI 校對模型：{model_id} {ref_note}...",
                 batch_message_fn=lambda done, total, _lt=lang_tag, _rt=ref_tag: f"本地 AI {_lt}語境文字校對中{_rt} ({done}/{total})...",
                 progress_range=(span_start, span_end),
+                on_fallback=_record_warning,
             )
 
         for idx, (cue, old_txt, new_txt) in enumerate(zip(working, texts, corrected, strict=True)):

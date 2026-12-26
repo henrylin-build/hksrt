@@ -171,6 +171,7 @@ def run_batched_llm_json(
     batch_message_fn: Optional[Callable[[int, int], str]] = None,
     progress_range: tuple[float, float] = (0.10, 0.95),
     done_message: Optional[str] = None,
+    on_fallback: Optional[Callable[[str], None]] = None,
 ) -> list[T]:
     """Run a batched local MLX LLM JSON workflow with unified loading, template, parsing & fallback."""
     if not items:
@@ -199,13 +200,27 @@ def run_batched_llm_json(
             {"role": "user", "content": user_prompt},
         ]
         prompt = apply_chat_template_safe(tokenizer, messages)
+        fallback_reason: Optional[str] = None
         try:
             response = _generate_text(model, tokenizer, prompt, max_tokens_fn(batch))
             parsed = parse_fn(response, len(batch))
+            if parsed is None:
+                logger.warning("Local MLX LLM batch returned invalid JSON length; falling back to rules for batch.")
+                fallback_reason = "本地 AI 輸出格式異常，部分批次已自動改用規則處理"
         except Exception as exc:
             logger.warning("Local MLX LLM batch inference failed (%s); falling back to rules for batch.", exc)
+            _clear_mlx_memory_cache()
+            err_lower = str(exc).lower()
+            if "insufficient memory" in err_lower or "outofmemory" in err_lower or "oom" in err_lower:
+                fallback_reason = (
+                    "本地 AI 記憶體不足（GPU OOM），已自動改用規則處理（建議改用 Qwen3-4B 或 Qwen3-ASR 1.7B）"
+                )
+            else:
+                fallback_reason = f"本地 AI 批次處理失敗，已自動改用規則處理（{exc}）"
             parsed = None
         if parsed is None:
+            if on_fallback and fallback_reason:
+                on_fallback(fallback_reason)
             batch_out = fallback_fn(batch)
         elif postprocess_fn is not None:
             batch_out = postprocess_fn(batch, parsed)

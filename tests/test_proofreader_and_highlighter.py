@@ -172,3 +172,99 @@ def test_english_proofread_capitalizes_after_cantonese_raw_text_and_keeps_empty_
     out, _ = proofread_cues(cues, engine="rules", target_field="english_text", strip_trailing_punct=True)
     assert out[1].english_text.startswith("It was delicious")
     assert out[2].english_text == ""
+
+
+def test_cantonese_yuk_preserved_and_creator_tech_rules():
+    from backend.glossary import to_hk_traditional
+
+    # Motion verb 郁 must NOT be corrupted into 鬱 by OpenCC s2hk
+    assert to_hk_traditional("部舊Mac都跑得郁") == "部舊Mac都跑得郁"
+    assert to_hk_traditional("唔郁就咪郁一郁") == "唔郁就咪郁一郁"
+    # Genuine 鬱 words must stay 鬱
+    assert to_hk_traditional("抑郁症同忧郁好郁闷") == "抑鬱症同憂鬱好鬱悶"
+
+    cues = [
+        SubtitleCue(id="c1", start=0.0, end=2.0, spoken_text="用cap cut剪片一系收月費"),
+        SubtitleCue(id="c2", start=2.0, end=4.0, spoken_text="呢一系列工具喺8gb macbook都跑得喐"),
+    ]
+    fixed, changes = proofread_cues(cues, engine="rules", target_field="spoken_text")
+    assert len(changes) == 2
+    assert fixed[0].spoken_text == "用CapCut剪片一係收月費"
+    # 一系列 must stay 一系列 (not corrupted to 一係列)
+    assert fixed[1].spoken_text == "呢一系列工具喺8GB MacBook都跑得郁"
+
+
+def test_unload_asr_models_releases_mlx_whisper_holder(monkeypatch):
+    import sys
+    import types
+
+    from backend import asr as asr_mod
+
+    fake_mod = types.ModuleType("mlx_whisper.transcribe")
+
+    class FakeModelHolder:
+        model = object()
+        model_path = "mlx-community/whisper-large-v3-mlx"
+
+    fake_mod.ModelHolder = FakeModelHolder
+    monkeypatch.setitem(sys.modules, "mlx_whisper.transcribe", fake_mod)
+
+    cleared = []
+    monkeypatch.setattr(asr_mod, "_clear_mlx_memory_cache", lambda: cleared.append(True))
+
+    asr_mod.unload_asr_models()
+    assert FakeModelHolder.model is None
+    assert FakeModelHolder.model_path is None
+    assert cleared == [True]
+
+
+def test_proofreader_surfaces_metal_oom_warning(monkeypatch):
+    from backend import llm as llm_mod
+
+    class DummyTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **_kw):
+            return "PROMPT"
+
+    monkeypatch.setattr(llm_mod, "get_mlx_llm", lambda _mid: ("mock_model", DummyTokenizer()))
+
+    def _boom(_m, _t, _p, _mt):
+        raise RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory).")
+
+    monkeypatch.setattr(llm_mod, "_generate_text", _boom)
+
+    warnings: list[str] = []
+    cues = [SubtitleCue(id="o1", start=0.0, end=1.5, spoken_text="每一次要上廣東話字幕")]
+    out, _ = proofread_cues(
+        cues,
+        engine="local_llm",
+        target_field="spoken_text",
+        llm_model="mlx-community/Qwen3-8B-4bit",
+        warnings_out=warnings,
+    )
+    assert out[0].spoken_text == "每一次要上廣東話字幕"
+    assert len(warnings) == 1
+    assert "GPU OOM" in warnings[0]
+
+
+def test_rescale_cue_timings_restores_fast_speech_timestamps():
+    from backend.asr import rescale_cue_timings
+    from backend.models import WordTiming
+
+    cues = [
+        SubtitleCue(
+            id="f1",
+            start=10.0,
+            end=12.0,
+            spoken_text="測試慢速還原",
+            words=[
+                WordTiming(word="測試", start=10.0, end=11.0),
+                WordTiming(word="還原", start=11.0, end=12.0),
+            ],
+        )
+    ]
+    restored = rescale_cue_timings(cues, 0.85, max_duration=10.1)
+    assert restored[0].start == 8.5
+    assert restored[0].end == 10.1  # clamped to max_duration
+    assert restored[0].words[0].start == 8.5
+    assert restored[0].words[0].end == 9.35
+    assert restored[0].words[1].end == 10.1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import wave
 from collections.abc import Callable
@@ -77,7 +78,7 @@ def _clear_mlx_memory_cache() -> None:
 
 
 def unload_asr_models() -> None:
-    """Release cached Qwen3-ASR and ForcedAligner models before loading downstream local LLMs."""
+    """Release cached Qwen3-ASR, ForcedAligner, and MLX Whisper models before loading downstream local LLMs."""
     global _LOADED_QWEN_ASR_ID, _LOADED_QWEN_ASR, _LOADED_QWEN_ALIGNER_ID, _LOADED_QWEN_ALIGNER
     released = False
     with _QWEN_ASR_LOCK:
@@ -90,8 +91,48 @@ def unload_asr_models() -> None:
             _LOADED_QWEN_ALIGNER = None
             _LOADED_QWEN_ALIGNER_ID = None
             released = True
+    # Also release mlx_whisper's module-level ModelHolder singleton (otherwise ~3GB stays pinned in Metal RAM)
+    whisper_mod = sys.modules.get("mlx_whisper.transcribe")
+    if whisper_mod is not None:
+        holder = getattr(whisper_mod, "ModelHolder", None)
+        if holder is not None and (
+            getattr(holder, "model", None) is not None
+            or getattr(holder, "model_path", None) is not None
+        ):
+            holder.model = None
+            holder.model_path = None
+            released = True
     if released:
         _clear_mlx_memory_cache()
+
+
+def rescale_cue_timings(
+    cues: list[SubtitleCue],
+    factor: float,
+    *,
+    max_duration: Optional[float] = None,
+) -> list[SubtitleCue]:
+    """Multiply all cue and word timestamps by `factor` (used to restore original timings after atempo ASR)."""
+    if not cues or factor <= 0 or abs(factor - 1.0) < 1e-6:
+        return cues
+    limit = float(max_duration) if (max_duration is not None and max_duration > 0) else None
+    rescaled: list[SubtitleCue] = []
+    for cue in cues:
+        new_start = max(0.0, round(cue.start * factor, 3))
+        new_end = max(new_start + 0.05, round(cue.end * factor, 3))
+        if limit is not None:
+            new_start = min(new_start, max(0.0, round(limit - 0.05, 3)))
+            new_end = min(max(new_start + 0.05, new_end), round(limit, 3))
+        new_words = []
+        for w in cue.words:
+            ws = max(0.0, round(w.start * factor, 3))
+            we = max(ws, round(w.end * factor, 3))
+            if limit is not None:
+                ws = min(ws, round(limit, 3))
+                we = min(max(ws, we), round(limit, 3))
+            new_words.append(w.model_copy(update={"start": ws, "end": we}))
+        rescaled.append(cue.model_copy(update={"start": new_start, "end": new_end, "words": new_words}))
+    return rescaled
 
 
 def _get_qwen3_asr_model(model_id: str):

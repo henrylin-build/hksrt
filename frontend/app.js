@@ -205,7 +205,8 @@ async function handleCueJobProgress(data, cfg) {
         updateActiveStyle: cfg.updateActiveStyle,
       });
       if (cfg.onCompleted) cfg.onCompleted(data);
-      toast(data.message, "ok", cfg.toastDuration);
+      const hasWarn = Array.isArray(data.warnings) && data.warnings.length > 0;
+      toast(data.message, hasWarn ? "warn" : "ok", hasWarn ? 9000 : cfg.toastDuration);
     } catch (e) {
       toast(`同步最新字幕失敗：${e.message}`, "err", 5000);
     }
@@ -273,7 +274,12 @@ function connectSSE() {
             (typeof data.cue_count === "number" && data.cue_count !== prevCueCount && data.cue_count > 0));
         if (transitionedToDone) {
           await selectProject(data.id, { preservePlayback: true });
-          toast(`字幕生成完成！共 ${data.cue_count} 句`, "ok");
+          const hasWarn = typeof data.stage_message === "string" && data.stage_message.includes("⚠️");
+          if (hasWarn) {
+            toast(data.stage_message, "warn", 9000);
+          } else {
+            toast(`字幕生成完成！共 ${data.cue_count} 句`, "ok");
+          }
         } else if (data.status === "failed") {
           renderCueList();
           syncSimpleModeUI();
@@ -383,6 +389,7 @@ async function handleFileUpload(fileList) {
   form.append("enable_proofread", prMode === "off" ? "false" : "true");
   form.append("proofread_engine", prMode === "local_llm" ? "local_llm" : "rules");
   form.append("convert_engine", $("quickEngine").value);
+  form.append("fast_speech_mode", $("quickFastSpeech")?.checked ? "true" : "false");
   form.append("auto_start", "false");
 
   toast(`正在上傳 ${files.length} 個檔案...`, "info");
@@ -459,6 +466,7 @@ async function startProjectTranscribe({
       enable_proofread: prMode !== "off",
       proofread_engine: prMode === "local_llm" ? "local_llm" : "rules",
       convert_engine: $("quickEngine").value,
+      fast_speech_mode: Boolean($("quickFastSpeech")?.checked),
     };
     if (Number.isInteger(maxCharsOverride) && maxCharsOverride >= 6 && maxCharsOverride <= 60) {
       payload.max_chars_per_line = maxCharsOverride;
@@ -627,6 +635,12 @@ async function selectProject(projectId, { preservePlayback = false } = {}) {
   }
   if ($("quickStyle") && proj.target_style) {
     $("quickStyle").value = proj.target_style;
+  }
+  if ($("quickFastSpeech")) {
+    $("quickFastSpeech").checked = Boolean(proj.fast_speech_mode);
+  }
+  if ($("simpleFastSpeech")) {
+    $("simpleFastSpeech").checked = Boolean(proj.fast_speech_mode);
   }
   if ($("backupsBar")) {
     $("backupsBar").classList.add("hidden");

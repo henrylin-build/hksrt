@@ -43,6 +43,7 @@ async def upload_projects(
     convert_engine: Optional[Literal["rules", "local_llm"]] = Form(None),
     max_chars_per_line: Optional[int] = Form(None, ge=6, le=60),
     strip_trailing_punct: Optional[bool] = Form(None),
+    fast_speech_mode: Optional[bool] = Form(None),
     auto_start: bool = Form(False),
 ):
     settings = load_settings()
@@ -100,6 +101,7 @@ async def upload_projects(
                 strip_trailing_punct=(
                     settings.strip_trailing_punct if strip_trailing_punct is None else strip_trailing_punct
                 ),
+                fast_speech_mode=bool(fast_speech_mode) if fast_speech_mode is not None else False,
             )
         except ValidationError as exc:
             shutil.rmtree(pdir, ignore_errors=True)
@@ -151,6 +153,8 @@ def re_transcribe(project_id: str, body: Optional[TranscribeTriggerRequest] = No
             proj.max_chars_per_line = body.max_chars_per_line
         if body.strip_trailing_punct is not None:
             proj.strip_trailing_punct = body.strip_trailing_punct
+        if body.fast_speech_mode is not None:
+            proj.fast_speech_mode = body.fast_speech_mode
         save_project(proj)
     queue_manager.enqueue_transcription(project_id)
     return {"status": "queued", "project_id": project_id}

@@ -18,6 +18,11 @@ HK_GENERAL_TYPO_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<=[就都成日會好易容易令人])唔以為"), "誤以為"),
     (re.compile(r"(?<=[喺係上睇用開玩最近])Thread(?![sS])"), "Threads"),
     (re.compile(r"(?<=[最近睇開玩])thread(?![sS])"), "Threads"),
+    # Common creator / tech brand & memory unit casing (CJK chars count as \w in Python re, so use ASCII letter boundaries)
+    (re.compile(r"(?<![A-Za-z])cap\s*cut(?![A-Za-z])", re.I), "CapCut"),
+    (re.compile(r"(?<![A-Za-z])mac\s*book(?![A-Za-z])", re.I), "MacBook"),
+    (re.compile(r"(?<![A-Za-z])apple\s*silicon(?![A-Za-z])", re.I), "Apple Silicon"),
+    (re.compile(r"(?<![A-Za-z0-9])([1-9]\d?)\s*gb(?![A-Za-z])", re.I), r"\1GB"),
     # Frequent Chinese/Cantonese typo & homophone fixes
     (re.compile(r"交待"), "交代"),
     (re.compile(r"再接再勵"), "再接再厲"),
@@ -74,6 +79,8 @@ HK_SPOKEN_COLLOQUIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"試左"), "試咗"),
     (re.compile(r"畀左"), "畀咗"),
     (re.compile(r"俾左"), "俾咗"),
+    (re.compile(r"一系(?!列|統)"), "一係"),
+    (re.compile(r"(?<=[呢嗰])個系(?!列|統)"), "個係"),
     (re.compile(r"無問題"), "冇問題"),
 ]
 

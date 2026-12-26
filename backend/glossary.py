@@ -18,6 +18,25 @@ def _get_opencc(config: str) -> OpenCC:
     return OpenCC(config)
 
 
+# OpenCC `s2hk` maps Simplified `郁` -> `鬱`, which corrupts Hong Kong Cantonese motion verb `郁`
+# (e.g. 跑得郁, 唔郁, 郁一郁, 郁手, 郁唔到) while real `鬱` words (憂鬱, 抑鬱, 鬱悶, 鬱金香) must stay `鬱`.
+_CANTONESE_YUK_BEFORE_RE = re.compile(
+    r"((?:跑得|行得|推得|拉得|搬得|拎得|抬得|轉得|開得|帶得|跑唔|行唔|推唔|拉唔|搬唔|拎唔|照樣|繼續|完全唔|[唔咪冇仲點照一]))鬱"
+)
+_CANTONESE_YUK_AFTER_RE = re.compile(
+    r"鬱(?=(?:得|唔到|手|身|動|一[郁鬱]|下|吓|親|到|咗|緊|啲|嚟|去|過|晒|曬))"
+)
+
+
+def _restore_cantonese_yuk(text: str) -> str:
+    if "鬱" not in text:
+        return text
+    out = _CANTONESE_YUK_AFTER_RE.sub("郁", text)
+    out = _CANTONESE_YUK_BEFORE_RE.sub(r"\1郁", out)
+    out = out.replace("郁一鬱", "郁一郁")
+    return out
+
+
 def to_hk_traditional(text: str) -> str:
     """Convert any Simplified or non-HK Traditional variants into HK Traditional Chinese."""
     if not text:
@@ -25,7 +44,7 @@ def to_hk_traditional(text: str) -> str:
     # First s2hk converts Simplified -> HK Traditional; t2hk ensures Taiwan/general variants become HK standard.
     converted = _get_opencc("s2hk").convert(text)
     converted = _get_opencc("t2hk").convert(converted)
-    return converted
+    return _restore_cantonese_yuk(converted)
 
 
 def _apply_pairs(text: str, pairs: Iterable[tuple[str, str]]) -> str:

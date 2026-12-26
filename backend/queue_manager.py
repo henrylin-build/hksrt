@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
 
-from .asr import transcribe_cantonese, unload_asr_models
+from .asr import rescale_cue_timings, transcribe_cantonese, unload_asr_models
 from .burn_in import burn_in_hardsubs
 from .burn_queue import BurnQueueStore
 from .config import get_default_english_font_path
@@ -20,6 +20,7 @@ from .llm import unload_mlx_llm
 from .media import (
     compute_target_resolution,
     extract_audio_wav,
+    extract_slowed_audio_wav,
     format_effective_fps_label,
     probe_media,
 )
@@ -341,10 +342,23 @@ class BatchQueueManager:
 
             # Stage 2: MLX Whisper / Qwen3-ASR (Hong Kong Cantonese or English)
             lang_label = "英文" if project.source_language == "en" else "香港廣東話"
+            asr_tempo = 0.85 if project.fast_speech_mode else 1.0
+            slow_wav_path = project_dir(project_id) / "audio_16k_slow.wav"
+            asr_wav_path = wav_path
+            if project.fast_speech_mode:
+                if not _persist_progress(
+                    JobStatus.EXTRACTING,
+                    0.11,
+                    "已啟用加速影片補償：正產生 0.85× 慢速辨識音軌...",
+                ):
+                    return
+                asr_wav_path = extract_slowed_audio_wav(wav_path, slow_wav_path, tempo=asr_tempo)
+
+            speed_tag = "（0.85× 快語速補償）" if project.fast_speech_mode else ""
             if not _persist_progress(
                 JobStatus.TRANSCRIBING,
                 0.15,
-                f"正在用 {project.asr_model} 進行{lang_label}語音辨識...",
+                f"正在用 {project.asr_model} 進行{lang_label}語音辨識{speed_tag}...",
             ):
                 return
 
@@ -353,17 +367,28 @@ class BatchQueueManager:
 
             is_en_source = project.source_language == "en"
             asr_target = "english" if is_en_source else ("written" if project.target_style in ("written", "written_en") else "spoken")
-            cues = transcribe_cantonese(
-                wav_path,
-                model_id=project.asr_model,
-                glossary=glossary,
-                source_language=project.source_language,
-                target_style=asr_target,
-                max_chars_per_line=project.max_chars_per_line,
-                strip_trailing_punct=project.strip_trailing_punct,
-                condition_on_previous_text=settings.condition_on_previous_text,
-                progress_cb=on_asr_progress,
-            )
+            try:
+                cues = transcribe_cantonese(
+                    asr_wav_path,
+                    model_id=project.asr_model,
+                    glossary=glossary,
+                    source_language=project.source_language,
+                    target_style=asr_target,
+                    max_chars_per_line=project.max_chars_per_line,
+                    strip_trailing_punct=project.strip_trailing_punct,
+                    condition_on_previous_text=settings.condition_on_previous_text,
+                    progress_cb=on_asr_progress,
+                )
+            finally:
+                if project.fast_speech_mode:
+                    slow_wav_path.unlink(missing_ok=True)
+
+            if project.fast_speech_mode and cues:
+                cues = rescale_cue_timings(
+                    cues,
+                    asr_tempo,
+                    max_duration=media_info.duration or None,
+                )
 
             proofread_changes: list[dict] = []
             fallback_notes: list[str] = []
@@ -413,6 +438,7 @@ class BatchQueueManager:
                     _persist_progress(progress=0.72 + 0.12 * pct, stage_message=msg)
 
                 primary_field = "english_text" if is_en_source else ("written_text" if asr_target == "written" else "spoken_text")
+                proofread_warnings: list[str] = []
                 try:
                     cues, proofread_changes = proofread_cues(
                         cues,
@@ -423,7 +449,11 @@ class BatchQueueManager:
                         reference_script=current_ref_script,
                         strip_trailing_punct=project.strip_trailing_punct,
                         progress_cb=on_proofread_progress,
+                        warnings_out=proofread_warnings,
                     )
+                    for w in proofread_warnings:
+                        if w not in fallback_notes:
+                            fallback_notes.append(w)
                 except Exception:
                     if project.proofread_engine == "local_llm":
                         fallback_notes.append("AI 校對暫不可用，已自動改用規則校對")
@@ -568,7 +598,7 @@ class BatchQueueManager:
                     next_active_style = style_map.get(ts, StyleMode.SPOKEN)
 
             fix_note = f"（文字校對修正 {len(proofread_changes)} 處）" if proofread_changes else ""
-            warn_note = f" · {'；'.join(fallback_notes)}" if fallback_notes else ""
+            warn_note = f" · ⚠️ {'；'.join(fallback_notes)}" if fallback_notes else ""
             final_msg = f"完成！共生成 {len(cues)} 句字幕{fix_note}{warn_note}"
 
             def _finalize(latest: Project) -> None:
@@ -695,6 +725,7 @@ class BatchQueueManager:
 
         def _compute(project: Project, on_prog: Callable[[float, str], None]) -> dict[str, Any]:
             ref_script = project.reference_script if task_ref_script is None else task_ref_script
+            proofread_warnings: list[str] = []
             new_cues, changes = proofread_cues(
                 project.cues,
                 engine=engine,
@@ -704,6 +735,7 @@ class BatchQueueManager:
                 reference_script=ref_script,
                 strip_trailing_punct=project.strip_trailing_punct,
                 progress_cb=on_prog,
+                warnings_out=proofread_warnings,
             )
             # Only merge fields that actually had changes (avoids clobbering concurrent edits on untouched tracks)
             fields = {ch["field"] for ch in changes if ch.get("field")}
@@ -713,15 +745,17 @@ class BatchQueueManager:
             def _apply_meta(latest: Project) -> None:
                 latest.proofread_changes = changes
 
+            warn_suffix = f" · ⚠️ {'；'.join(proofread_warnings)}" if proofread_warnings else ""
             return {
                 "computed_cues": new_cues,
                 "updated_fields": fields,
                 "backup_reason": "AI 文字校對前" if changes else None,
                 "apply_meta": _apply_meta,
-                "done_message": f"文字校對完成！共修正 {len(changes)} 處錯字",
+                "done_message": f"文字校對完成！共修正 {len(changes)} 處錯字{warn_suffix}",
                 "extra_payload": lambda _latest: {
                     "changes_count": len(changes),
                     "changes": changes,
+                    "warnings": proofread_warnings,
                 },
             }
 

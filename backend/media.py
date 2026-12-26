@@ -118,6 +118,29 @@ def extract_audio_wav(media_path: Path, wav_path: Path) -> Path:
     return wav_path
 
 
+def extract_slowed_audio_wav(input_path: Path, out_wav_path: Path, tempo: float = 0.85) -> Path:
+    """Time-stretch audio (pitch-preserved via FFmpeg `atempo`) to 16kHz mono WAV for fast/sped-up speech ASR."""
+    if not (0.5 <= tempo <= 1.0):
+        raise ValueError(f"tempo 必須介乎 0.5 至 1.0，收到：{tempo}")
+    ffmpeg, _ = _ensure_ffmpeg()
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i", str(input_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-af", f"atempo={tempo:.4f}",
+        "-c:a", "pcm_s16le",
+        str(out_wav_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"慢速音軌產生失敗：{proc.stderr[-400:]}")
+    return out_wav_path
+
+
 def extract_preview_audio_wav(media_path: Path, wav_path: Path) -> Path:
     """Extract 48kHz stereo 16-bit PCM WAV for clean, artifact-free browser audio playback.
 

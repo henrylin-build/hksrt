@@ -886,8 +886,11 @@ export function syncSimpleModeUI({ forceReloadMedia = false } = {}) {
     }
   }
 
-  // Step 2: Choices, ref script, transcribe button & progress
+  // Step 2: Choices, fast-speech toggle, ref script, transcribe button & progress
   syncSimpleChoices();
+  if ($("simpleFastSpeech") && $("quickFastSpeech")) {
+    $("simpleFastSpeech").checked = $("quickFastSpeech").checked;
+  }
   const refInput = $("simpleRefScript");
   if (refInput && document.activeElement !== refInput) {
     refInput.value = proj?.reference_script || "";
@@ -983,6 +986,18 @@ export function bindSimpleModeEvents({ onUploadFiles } = {}) {
     const pid = $("simpleProjectSelect").value;
     if (pid && pid !== state.activeProjectId) {
       emit("project:select", { projectId: pid });
+    }
+  });
+
+  // Keep Pro & Simple fast-speech slowdown toggle in sync
+  $("simpleFastSpeech")?.addEventListener("change", () => {
+    if ($("quickFastSpeech")) {
+      $("quickFastSpeech").checked = Boolean($("simpleFastSpeech").checked);
+    }
+  });
+  $("quickFastSpeech")?.addEventListener("change", () => {
+    if ($("simpleFastSpeech")) {
+      $("simpleFastSpeech").checked = Boolean($("quickFastSpeech").checked);
     }
   });
 

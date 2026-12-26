@@ -243,6 +243,7 @@ class Project(BaseModel):
     convert_engine: Literal["rules", "local_llm"] = "rules"
     max_chars_per_line: int = Field(default=18, ge=6, le=60)
     strip_trailing_punct: bool = True
+    fast_speech_mode: bool = False
     cues: list[SubtitleCue] = Field(default_factory=list)
     text_overlays: list[TextOverlay] = Field(default_factory=list)
     translated_language: str = ""
@@ -339,3 +340,4 @@ class TranscribeTriggerRequest(BaseModel):
     convert_engine: Optional[Literal["rules", "local_llm"]] = None
     max_chars_per_line: Optional[int] = Field(default=None, ge=6, le=60)
     strip_trailing_punct: Optional[bool] = None
+    fast_speech_mode: Optional[bool] = None
