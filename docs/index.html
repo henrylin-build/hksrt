@@ -10,20 +10,25 @@
   <meta property="og:type" content="website" />
   <style>
     :root {
-      --bg-canvas: #090b10;
-      --bg-panel: #111520;
-      --bg-card: #171c2b;
-      --bg-card-hover: #1e2538;
-      --border: rgba(148, 163, 184, 0.16);
-      --border-strong: rgba(148, 163, 184, 0.3);
-      --text-primary: #f8fafc;
-      --text-secondary: #94a3b8;
-      --accent: #f59e0b;
-      --accent-hover: #fbbf24;
-      --accent-soft: rgba(245, 158, 11, 0.14);
-      --jade: #10b981;
-      --jade-soft: rgba(16, 185, 129, 0.14);
-      --blue: #38bdf8;
+      color-scheme: light;
+      --bg-canvas: #ffffff;
+      --bg-panel: #ffffff;
+      --bg-subtle: #f8fafc;
+      --bg-card: #ffffff;
+      --bg-card-hover: #f8fafc;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 2px 6px rgba(15, 23, 42, 0.05), 0 12px 28px rgba(15, 23, 42, 0.06);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --accent: #d97706;
+      --accent-hover: #b45309;
+      --accent-soft: #fffbeb;
+      --jade: #059669;
+      --jade-text: #047857;
+      --jade-soft: #ecfdf5;
+      --blue: #0284c7;
       --radius-md: 12px;
       --radius-lg: 18px;
       --font-sans: "PingFang HK", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
@@ -37,8 +42,8 @@
     body {
       margin: 0;
       background:
-        radial-gradient(circle at 18% 0%, rgba(245, 158, 11, 0.12), transparent 38%),
-        radial-gradient(circle at 85% 10%, rgba(16, 185, 129, 0.08), transparent 36%),
+        radial-gradient(circle at 18% 0%, rgba(245, 158, 11, 0.07), transparent 36%),
+        radial-gradient(circle at 85% 6%, rgba(16, 185, 129, 0.055), transparent 34%),
         var(--bg-canvas);
       color: var(--text-primary);
       font-family: var(--font-sans);
@@ -61,7 +66,8 @@
       top: 0;
       z-index: 40;
       backdrop-filter: blur(14px);
-      background: rgba(9, 11, 16, 0.8);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(255, 255, 255, 0.88);
       border-bottom: 1px solid var(--border);
     }
 
@@ -86,23 +92,24 @@
       height: 34px;
       border-radius: 10px;
       background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
-      color: #090b10;
+      color: #ffffff;
       font-weight: 800;
       font-size: 14px;
       display: grid;
       place-items: center;
-      box-shadow: 0 6px 20px rgba(245, 158, 11, 0.3);
+      box-shadow: 0 4px 14px rgba(234, 88, 12, 0.24);
     }
 
     .brand-name {
       font-size: 16px;
       font-weight: 800;
       letter-spacing: 0.02em;
+      color: var(--text-primary);
     }
 
     .brand-sub {
       font-size: 12.5px;
-      color: var(--accent);
+      color: var(--accent-hover);
       font-weight: 600;
       margin-left: 5px;
     }
@@ -121,7 +128,7 @@
       transition: color 0.15s;
     }
 
-    .nav-links a:hover { color: var(--text-primary); }
+    .nav-links a:not(.btn):hover { color: var(--text-primary); }
 
     /* Buttons */
     .btn {
@@ -135,34 +142,38 @@
       text-decoration: none;
       cursor: pointer;
       border: 1px solid transparent;
-      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
     }
 
     .btn:active { transform: translateY(1px); }
 
     .btn-primary {
-      background: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
-      color: #090b10;
+      background: linear-gradient(135deg, #d97706 0%, #c2410c 100%);
+      color: #ffffff;
       padding: 13px 24px;
       font-size: 15.5px;
-      box-shadow: 0 10px 28px rgba(245, 158, 11, 0.28);
+      box-shadow: 0 8px 22px rgba(217, 119, 6, 0.24);
     }
 
     .btn-primary:hover {
-      background: linear-gradient(135deg, #fbbf24 0%, #fb923c 100%);
+      background: linear-gradient(135deg, #b45309 0%, #9a3412 100%);
+      color: #ffffff;
+      box-shadow: 0 10px 26px rgba(194, 65, 12, 0.28);
     }
 
     .btn-secondary {
-      background: var(--bg-card);
+      background: #ffffff;
       color: var(--text-primary);
       border-color: var(--border-strong);
       padding: 13px 20px;
       font-size: 15px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
     }
 
     .btn-secondary:hover {
-      background: var(--bg-card-hover);
+      background: var(--bg-subtle);
       border-color: var(--accent);
+      color: var(--accent-hover);
     }
 
     .btn-sm {
@@ -195,13 +206,13 @@
       border-radius: 999px;
       background: var(--accent-soft);
       color: var(--accent-hover);
-      border: 1px solid rgba(245, 158, 11, 0.32);
+      border: 1px solid rgba(217, 119, 6, 0.28);
     }
 
     .pill.jade {
       background: var(--jade-soft);
-      color: #6ee7b7;
-      border-color: rgba(16, 185, 129, 0.34);
+      color: var(--jade-text);
+      border-color: rgba(5, 150, 105, 0.28);
     }
 
     .hero h1 {
@@ -210,10 +221,11 @@
       font-size: clamp(30px, 5vw, 50px);
       line-height: 1.18;
       letter-spacing: -0.02em;
+      color: var(--text-primary);
     }
 
     .hero h1 .hl {
-      background: linear-gradient(90deg, #fbbf24 0%, #fb923c 55%, #34d399 100%);
+      background: linear-gradient(90deg, #d97706 0%, #ea580c 52%, #059669 100%);
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
@@ -225,6 +237,8 @@
       font-size: 16.5px;
       color: var(--text-secondary);
     }
+
+    .hero-desc strong { color: var(--text-primary); }
 
     .hero-cta {
       display: flex;
@@ -257,6 +271,7 @@
       margin: 0 0 8px;
       font-size: clamp(22px, 3.2vw, 30px);
       letter-spacing: -0.01em;
+      color: var(--text-primary);
     }
 
     .section-head p {
@@ -278,6 +293,13 @@
       border: 1px solid var(--border);
       border-radius: var(--radius-lg);
       padding: 22px;
+      box-shadow: var(--shadow-sm);
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-md);
     }
 
     .step-badge {
@@ -287,7 +309,7 @@
       height: 34px;
       border-radius: 50%;
       background: var(--accent-soft);
-      border: 1px solid rgba(245, 158, 11, 0.4);
+      border: 1px solid rgba(217, 119, 6, 0.34);
       color: var(--accent-hover);
       font-weight: 800;
       font-size: 15px;
@@ -297,6 +319,7 @@
     .card h3 {
       margin: 0 0 8px;
       font-size: 17px;
+      color: var(--text-primary);
     }
 
     .card p {
@@ -304,6 +327,8 @@
       font-size: 14px;
       color: var(--text-secondary);
     }
+
+    .card p strong { color: var(--text-primary); }
 
     /* Feature Grid */
     .feat-grid {
@@ -323,6 +348,7 @@
       border-radius: var(--radius-lg);
       border: 1px solid var(--border);
       background: var(--bg-panel);
+      box-shadow: var(--shadow-sm);
     }
 
     table {
@@ -339,25 +365,35 @@
     }
 
     th {
-      background: rgba(255, 255, 255, 0.03);
+      background: var(--bg-subtle);
       font-size: 13px;
+      font-weight: 700;
       color: var(--text-secondary);
     }
+
+    td { color: var(--text-secondary); }
+    td strong { color: var(--text-primary); }
 
     tr:last-child td { border-bottom: none; }
 
     .col-hksrt {
-      background: rgba(16, 185, 129, 0.06);
-      color: #a7f3d0;
+      background: #f0fdf4;
+      color: #065f46;
       font-weight: 600;
+    }
+
+    th.col-hksrt {
+      background: var(--jade-soft);
+      color: #065f46;
     }
 
     /* Install / Gatekeeper Guide */
     .install-box {
-      background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), rgba(17, 21, 32, 0.95));
-      border: 1px solid rgba(245, 158, 11, 0.34);
+      background: linear-gradient(180deg, #fffbeb 0%, #ffffff 100%);
+      border: 1px solid rgba(217, 119, 6, 0.28);
       border-radius: var(--radius-lg);
       padding: 26px;
+      box-shadow: var(--shadow-sm);
     }
 
     .install-steps {
@@ -367,6 +403,7 @@
       flex-direction: column;
       gap: 12px;
       font-size: 14.5px;
+      color: var(--text-secondary);
     }
 
     .install-steps li strong { color: var(--text-primary); }
@@ -379,16 +416,17 @@
       margin-top: 8px;
       padding: 10px 14px;
       border-radius: 10px;
-      background: #07090e;
+      background: var(--bg-subtle);
       border: 1px solid var(--border-strong);
       font-family: var(--font-mono);
       font-size: 13px;
-      color: #fde68a;
+      font-weight: 600;
+      color: var(--text-primary);
       flex-wrap: wrap;
     }
 
     .copy-btn {
-      background: var(--bg-card);
+      background: #ffffff;
       color: var(--text-primary);
       border: 1px solid var(--border-strong);
       border-radius: 7px;
@@ -397,9 +435,15 @@
       font-size: 12px;
       font-weight: 700;
       cursor: pointer;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+      transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
     }
 
-    .copy-btn:hover { border-color: var(--accent); color: var(--accent-hover); }
+    .copy-btn:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-hover);
+    }
 
     /* FAQ */
     .faq-list {
@@ -413,18 +457,27 @@
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
       padding: 15px 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+      transition: border-color 0.16s ease;
+    }
+
+    details.faq-item[open] {
+      border-color: rgba(217, 119, 6, 0.3);
     }
 
     details.faq-item summary {
       cursor: pointer;
       font-weight: 700;
       font-size: 15px;
+      color: var(--text-primary);
       list-style: none;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
     }
+
+    details.faq-item summary::-webkit-details-marker { display: none; }
 
     details.faq-item summary::after {
       content: "+";
@@ -441,19 +494,23 @@
       color: var(--text-secondary);
     }
 
+    details.faq-item p strong { color: var(--text-primary); }
+
     code {
       font-family: var(--font-mono);
       font-size: 0.9em;
-      background: rgba(255, 255, 255, 0.08);
-      padding: 2px 6px;
+      background: #f1f5f9;
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      padding: 1.5px 6px;
       border-radius: 5px;
-      color: #fde68a;
+      color: #b45309;
     }
 
     /* Footer */
     footer {
       margin-top: 32px;
       padding: 28px 0 42px;
+      background: #ffffff;
       border-top: 1px solid var(--border);
       text-align: center;
       font-size: 13px;
@@ -472,6 +529,7 @@
       text-decoration: none;
       color: var(--text-primary);
       font-weight: 600;
+      transition: color 0.15s;
     }
 
     .footer-links a:hover { color: var(--accent-hover); }
@@ -668,7 +726,7 @@
         </details>
         <details class="faq-item">
           <summary>點解第一次生成字幕要等一陣？下載中途斷線點算？</summary>
-          <p>為了令安裝檔保持輕巧（315 MB），幾個 GB 嘅離線 AI 模型會喺你首次按生成字幕時先自動下載到本機 <code>~/Library/Application Support/HKSRT/models</code>。系統內置<strong>即時網速／剩餘時間進度條、⏸ 暫停、▶ HTTP Range 斷點續傳、斷線自動重試及鏡像站切換</strong>，即使中途斷線或暫停亦會保留已下載進度；下載完一次之後以後每次打開都秒速離線運行。</p>
+          <p>為了令安裝檔保持輕巧（316 MB），幾個 GB 嘅離線 AI 模型會喺你首次按生成字幕時先自動下載到本機 <code>~/Library/Application Support/HKSRT/models</code>。系統內置<strong>即時網速／剩餘時間進度條、⏸ 暫停、▶ HTTP Range 斷點續傳、斷線自動重試及鏡像站切換</strong>，即使中途斷線或暫停亦會保留已下載進度；下載完一次之後以後每次打開都秒速離線運行。</p>
         </details>
         <details class="faq-item">
           <summary>大模型會唔會好食硬碟？點樣清理或者完全移除 HKSRT？</summary>
@@ -682,7 +740,7 @@
     </section>
     <!-- Author & B2B Custom Services -->
     <section id="about">
-      <div class="card" style="display: flex; flex-direction: column; gap: 10px; border-color: rgba(148, 163, 184, 0.24);">
+      <div class="card" style="display: flex; flex-direction: column; gap: 10px; border-color: var(--border-strong);">
         <h2 style="margin: 0; font-size: 19px;">關於作者與企業客製</h2>
         <p style="margin: 0; font-size: 14px; color: var(--text-secondary);">
           <strong>HKSRT</strong> 由 <a href="https://www.threads.com/@henrylin.build" target="_blank" rel="noopener" style="color: var(--accent-hover); font-weight: 700; text-decoration: none;">@henrylin.build</a> 開發及開源維護，永久免費供香港內容創作者與中小企使用。
