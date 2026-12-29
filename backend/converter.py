@@ -62,6 +62,8 @@ def convert_text_rules(
         out = out.replace("正在正在", "正在").replace("沒有沒有", "沒有")
         if glossary:
             out = apply_glossary_text(out, glossary, is_written=True, strip_trailing_punct=strip_trailing_punct)
+        elif strip_trailing_punct:
+            out = to_hk_traditional(out.rstrip("。，？！：；,?!.;"))
     else:
         for src, dst in WRITTEN_TO_SPOKEN_PHRASES_SORTED:
             if src in out:
@@ -71,6 +73,8 @@ def convert_text_rules(
                 out = out.replace(src, dst)
         if glossary:
             out = apply_glossary_text(out, glossary, is_written=False, strip_trailing_punct=strip_trailing_punct)
+        elif strip_trailing_punct:
+            out = to_hk_traditional(out.rstrip("。，？！：；,?!.;"))
 
     return out.strip()
 
