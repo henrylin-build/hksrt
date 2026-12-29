@@ -8,7 +8,12 @@ from backend.highlighter import (
     highlight_cues,
 )
 from backend.models import GlossaryData, GlossaryRule, SubtitleCue
-from backend.proofreader import _build_proofread_system_prompt, proofread_cues
+from backend.proofreader import (
+    _build_proofread_system_prompt,
+    proofread_cues,
+    proofread_english_rules,
+    proofread_text_rules,
+)
 
 
 def test_hk_cantonese_proofreader_fixes_real_homophones():
@@ -268,3 +273,39 @@ def test_rescale_cue_timings_restores_fast_speech_timestamps():
     assert restored[0].words[0].start == 8.5
     assert restored[0].words[0].end == 9.35
     assert restored[0].words[1].end == 10.1
+
+
+def test_proofread_rules_strip_trailing_punct_without_glossary():
+    # Cantonese spoken & written rules must honor strip_trailing_punct even when glossary=None
+    assert proofread_text_rules("今日天氣幾好。", glossary=None, strip_trailing_punct=True) == "今日天氣幾好"
+    assert proofread_text_rules("今日天氣幾好。", glossary=None, strip_trailing_punct=False) == "今日天氣幾好。"
+    assert proofread_text_rules("今日天氣幾好？", glossary=None, strip_trailing_punct=True) == "今日天氣幾好？"
+    assert (
+        proofread_text_rules("今天天氣很好，非常舒服。", is_written=True, glossary=None, strip_trailing_punct=True)
+        == "今天天氣很好 非常舒服"
+    )
+    assert (
+        proofread_text_rules("今天天氣很好。", is_written=True, glossary=None, strip_trailing_punct=False)
+        == "今天天氣很好。"
+    )
+
+    # Parity with proofread_english_rules when glossary=None
+    assert proofread_english_rules("today is great.", glossary=None, strip_trailing_punct=True) == "Today is great"
+    assert proofread_english_rules("today is great.", glossary=None, strip_trailing_punct=False) == "Today is great."
+    assert proofread_english_rules("today is great?", glossary=None, strip_trailing_punct=True) == "Today is great?"
+
+    # End-to-end proofread_cues with glossary=None and strip_trailing_punct=True
+    cues = [
+        SubtitleCue(
+            id="np1",
+            start=0.0,
+            end=2.0,
+            spoken_text="今日天氣幾好。",
+            written_text="今天天氣很好。",
+            english_text="today is great.",
+        )
+    ]
+    fixed, _ = proofread_cues(cues, engine="rules", target_field="all", glossary=None, strip_trailing_punct=True)
+    assert fixed[0].spoken_text == "今日天氣幾好"
+    assert fixed[0].written_text == "今天天氣很好"
+    assert fixed[0].english_text == "Today is great"

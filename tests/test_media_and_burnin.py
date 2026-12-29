@@ -306,3 +306,209 @@ def test_karaoke_intervals_monotonic_and_renderer_edge_cases():
     opts = BurnInOptions(font_path="/nonexistent/corrupt_font.ttf#99", font_size=48)
     img = render_subtitle_overlay_image(640, 360, "   ", "", opts, text_overlays=[ov])
     assert img.getbbox() is not None
+
+
+def test_burn_in_clips_past_eof_650_cues_fast_and_clamps_straddling_items(
+    tmp_path: Path, sample_video: Path
+):
+    """Issue #1: 650 cues past a 2.0s MP4 must clip cleanly and burn in <2s instead of ~31s."""
+    import time
+
+    from backend.burn_in import _prepare_clipped_timeline_inputs
+    from backend.models import MediaInfo
+
+    info = probe_media(sample_video)
+    assert 1.8 <= info.duration <= 2.2
+
+    # 1. Precise unit assertions for EOF clipping, straddling clamp, zero-duration drop, and duration<=0 fallback
+    mixed_cues = [
+        SubtitleCue(id="ok", start=0.2, end=1.0, spoken_text="第一句正常"),
+        SubtitleCue(id="zero_dur", start=1.1, end=1.1, spoken_text="零時長應被略過"),
+        SubtitleCue(id="straddle", start=1.4, end=4.8, spoken_text="跨過片尾要截斷"),
+        SubtitleCue(id="at_eof", start=info.duration, end=info.duration + 1.5, spoken_text="剛好片尾應略過"),
+        SubtitleCue(id="past_eof", start=10.0, end=14.0, spoken_text="遠超片尾應略過"),
+    ]
+    mixed_overlays = [
+        TextOverlay(id="ov_full", text="全程水印", start=0.0, end=None),
+        TextOverlay(id="ov_straddle", text="跨尾花字", start=1.2, end=5.0, animation="pop"),
+        TextOverlay(id="ov_past", text="超尾花字", start=info.duration + 0.5, end=info.duration + 3.0),
+    ]
+    opts = BurnInOptions(style=StyleMode.SPOKEN, subtitle_animation="pop", karaoke_mode="pill")
+    dur, clip_end, active_cues, visible_overlays = _prepare_clipped_timeline_inputs(
+        mixed_cues, mixed_overlays, info, opts
+    )
+    assert clip_end == info.duration
+    assert dur == info.duration
+    assert len(active_cues) == 2
+    assert active_cues[0][0] == 0.2 and active_cues[0][1] == 1.0
+    assert active_cues[1][0] == 1.4 and active_cues[1][1] == info.duration
+    assert [ov.id for ov in visible_overlays] == ["ov_full", "ov_straddle"]
+
+    # Fallback when media_info.duration <= 0 must keep cues unclipped and derive duration from cues
+    unknown_info = MediaInfo(duration=0.0, width=640, height=360, fps=24.0)
+    fb_dur, fb_clip, fb_cues, fb_ovs = _prepare_clipped_timeline_inputs(
+        [SubtitleCue(id="c1", start=0.5, end=5.0, spoken_text="無時長備援")],
+        [TextOverlay(id="ov1", text="標題", start=0.0, end=5.0)],
+        unknown_info,
+        opts,
+    )
+    assert fb_clip is None
+    assert fb_dur == 5.0
+    assert len(fb_cues) == 1 and fb_cues[0][1] == 5.0
+    assert len(fb_ovs) == 1
+
+    # 2. End-to-end 650-cue animated + karaoke burn-in on 2.0s MP4 must finish well under 2.0s
+    cues_650 = [
+        SubtitleCue(
+            id=f"c_{i:04d}",
+            start=round(0.15 + i * 1.4, 3),
+            end=round(1.35 + i * 1.4, 3),
+            spoken_text=f"香港廣東話第 {i + 1} 句測試字幕",
+            english_text=f"Cantonese subtitle cue {i + 1}",
+            highlights=["香港"] if i % 2 == 0 else [],
+        )
+        for i in range(650)
+    ]
+    overlays_6 = [
+        TextOverlay(id="ov_brand", text="@hksrt", start=0.0, end=None, pos_x=0.18, pos_y=0.1, font_size=32),
+        TextOverlay(
+            id="ov_ai_1",
+            text="爆點開場！",
+            start=0.4,
+            end=4.5,
+            animation="slam",
+            stroke_width=5,
+            outer_stroke_color="#FFFFFF",
+            outer_stroke_width=4,
+            rotation=-4.0,
+        ),
+        *[
+            TextOverlay(id=f"ov_ai_past_{k}", text=f"超尾 {k}", start=50.0 * k, end=50.0 * k + 2.5, animation="pop")
+            for k in range(1, 5)
+        ],
+    ]
+
+    t0 = time.perf_counter()
+    out_mp4 = burn_in_hardsubs(
+        sample_video,
+        tmp_path / "clipped_650_cues.mp4",
+        cues_650,
+        info,
+        BurnInOptions(
+            style=StyleMode.SPOKEN_EN,
+            font_size=40,
+            subtitle_animation="pop",
+            karaoke_mode="pill",
+            emphasis_scale=1.2,
+        ),
+        text_overlays=overlays_6,
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert out_mp4.exists() and out_mp4.stat().st_size > 5000
+    assert elapsed_s < 2.0, f"Past-EOF 650-cue burn-in took too long: {elapsed_s:.2f}s"
+    out_info = probe_media(out_mp4)
+    assert abs(out_info.duration - info.duration) < 0.35
+
+
+def test_unified_timeline_sweep_exact_parity_and_parallel_pillow_rendering(tmp_path: Path):
+    """Issue #1: O((S+O)log(S+O)+B) sweep matches linear scan exactly, and parallel Pillow rendering is race-free."""
+    import time
+
+    from PIL import Image
+
+    from backend.burn_in import _execute_render_tasks, _sweep_unified_timeline
+
+    # 1. Exact equivalence vs reference linear scan with overlapping subtitle spans, karaoke intervals & multi-lane overlays
+    sub_spans = [
+        (0.2, 1.0, 0.2, "第一句", "First", ["第一"], 0),
+        (0.6, 1.4, 0.6, "重疊句", "Overlap", [], 1),  # Deliberate overlap: earlier span must win in [0.6, 1.0)
+        (1.4, 2.2, 1.4, "第二句", "Second", [], 0),
+        (2.2, 2.8, 1.4, "第二句", "Second", [], 1),
+        (3.5, 4.2, 3.5, "第三句", "Third", ["第三"], None),
+    ]
+    ov1 = TextOverlay(id="ov_bg", text="全程水印", start=0.0, end=None)
+    ov2 = TextOverlay(id="ov_mid", text="中段花字", start=0.8, end=2.5, animation="pop")
+    ov3 = TextOverlay(id="ov_top", text="疊加標籤", start=1.2, end=3.8, animation="slam")
+    ov_spans = [
+        (0.0, 5.0, ov1),
+        (0.8, 2.5, ov2),
+        (1.2, 3.8, ov3),
+    ]
+    boundaries = sorted({
+        0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.8, 2.2, 2.5, 2.8, 3.2, 3.5, 3.8, 4.2, 5.0
+    })
+
+    swept = _sweep_unified_timeline(boundaries, sub_spans, ov_spans)
+
+    # Reference O(spans * boundaries) linear implementation
+    expected = []
+    for i in range(len(boundaries) - 1):
+        t0, t1 = boundaries[i], boundaries[i + 1]
+        if t1 - t0 < 0.01:
+            continue
+        mid = (t0 + t1) * 0.5
+        sub_m = next((sp for sp in sub_spans if sp[0] <= mid < sp[1]), None)
+        ovs_m = [(os_t, ov) for os_t, oe_t, ov in ov_spans if os_t <= mid < oe_t]
+        expected.append((t0, t1, sub_m, ovs_m))
+
+    assert swept == expected
+
+    # 2. Long-video scale check: 4,800 karaoke spans + 10,000 boundaries + 20 overlays sweeps in < 0.25s
+    big_sub_spans = [
+        (round(i * 0.75, 3), round((i + 1) * 0.75, 3), round((i // 6) * 4.5, 3), f"字{i}", "", [], i % 6)
+        for i in range(4800)
+    ]
+    big_ov_spans = [
+        (float(k * 150), float(k * 150 + 40), TextOverlay(id=f"ov_{k}", text=f"花字{k}", start=float(k * 150), end=float(k * 150 + 40)))
+        for k in range(20)
+    ]
+    big_bounds = sorted({round(i * 0.36, 3) for i in range(10001)})
+    t0 = time.perf_counter()
+    big_segments = _sweep_unified_timeline(big_bounds, big_sub_spans, big_ov_spans)
+    sweep_s = time.perf_counter() - t0
+    assert len(big_segments) == len(big_bounds) - 1
+    assert sweep_s < 0.25, f"Sorted sweep over 4,800 spans x 10,000 boundaries too slow: {sweep_s:.3f}s"
+
+    # 3. Parallel ThreadPoolExecutor Pillow rendering safety + pixel determinism across repeated runs
+    opts = BurnInOptions(
+        style=StyleMode.SPOKEN_EN,
+        font_size=42,
+        subtitle_animation="pop",
+        karaoke_mode="pill",
+        emphasis_scale=1.2,
+    )
+    run_a = tmp_path / "par_a"
+    run_b = tmp_path / "par_b"
+    run_a.mkdir()
+    run_b.mkdir()
+
+    def _make_tasks(out_dir: Path):
+        return [
+            (
+                out_dir / f"frame_{i:03d}.png",
+                f"香港廣東話字幕 {i} 8GB" if i % 3 != 2 else f"日本語テスト {i} 한국어",
+                f"English subtitle line {i}",
+                ["8GB", "香港"],
+                i % 3,
+                [ov2] if i % 2 == 0 else [ov1, ov3],
+                0.06 if i % 4 == 0 else None,
+                {"ov_mid": 0.08} if i % 2 == 0 else {"ov_top": 0.10},
+            )
+            for i in range(20)
+        ]
+
+    progress_events: list[float] = []
+    tasks_a = _make_tasks(run_a)
+    tasks_b = _make_tasks(run_b)
+    _execute_render_tasks(tasks_a, 640, 360, opts, lambda p, _m: progress_events.append(p), "測試")
+    _execute_render_tasks(tasks_b, 640, 360, opts, None, "測試")
+
+    assert progress_events and progress_events[-1] == 0.30
+    for i in range(20):
+        pa = run_a / f"frame_{i:03d}.png"
+        pb = run_b / f"frame_{i:03d}.png"
+        assert pa.exists() and pb.exists()
+        with Image.open(pa) as img_a, Image.open(pb) as img_b:
+            assert img_a.size == (640, 360)
+            assert img_a.getbbox() is not None
+            assert img_a.tobytes() == img_b.tobytes(), f"Non-deterministic parallel render at frame {i}"

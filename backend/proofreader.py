@@ -18,7 +18,12 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Optional
 
 from .config import DEFAULT_LLM_MODEL
-from .glossary import apply_glossary_english_text, apply_glossary_text, to_hk_traditional
+from .glossary import (
+    apply_glossary_english_text,
+    apply_glossary_text,
+    clean_hk_subtitle_punctuation,
+    to_hk_traditional,
+)
 from .lexicon.proofread_rules import (
     BUILTIN_EN_PROOFREAD_PATTERNS,
     HK_GENERAL_TYPO_PATTERNS,
@@ -58,6 +63,8 @@ def proofread_text_rules(
             is_written=is_written,
             strip_trailing_punct=strip_trailing_punct,
         )
+    elif strip_trailing_punct:
+        out = clean_hk_subtitle_punctuation(out)
     return out.strip()
 
 

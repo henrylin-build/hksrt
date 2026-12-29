@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -82,28 +83,40 @@ def _detect_special_script_font(text: str) -> Optional[str]:
     return _special_script_font_for_key(_classify_text_script(text))
 
 
-@lru_cache(maxsize=16)
+_FONT_PROBE_LOCK = threading.Lock()
+_PINGFANG_HK_INDEX_CACHE: dict[str, int] = {}
+_FONT_TLS = threading.local()
+
+
 def _find_pingfang_hk_index(base_path: str) -> int:
-    """Probe PingFang.ttc once per process to find the preferred PingFang HK face index."""
-    best_idx = 0
-    preferred_styles = ("Medium", "Semibold", "Regular")
-    found_hk: dict[str, int] = {}
-    for idx in range(0, 24):
-        try:
-            f = ImageFont.truetype(base_path, size=24, index=idx)
-            family, style = f.getname()
-            if "HK" in family:
-                found_hk[style] = idx
-        except Exception:
-            break
-    for st in preferred_styles:
-        if st in found_hk:
-            best_idx = found_hk[st]
-            break
-    else:
-        if found_hk:
-            best_idx = next(iter(found_hk.values()))
-    return best_idx
+    """Probe PingFang.ttc once per process (thread-safely) to find the preferred PingFang HK face index."""
+    cached = _PINGFANG_HK_INDEX_CACHE.get(base_path)
+    if cached is not None:
+        return cached
+    with _FONT_PROBE_LOCK:
+        cached = _PINGFANG_HK_INDEX_CACHE.get(base_path)
+        if cached is not None:
+            return cached
+        best_idx = 0
+        preferred_styles = ("Medium", "Semibold", "Regular")
+        found_hk: dict[str, int] = {}
+        for idx in range(0, 24):
+            try:
+                f = ImageFont.truetype(base_path, size=24, index=idx)
+                family, style = f.getname()
+                if "HK" in family:
+                    found_hk[style] = idx
+            except Exception:
+                break
+        for st in preferred_styles:
+            if st in found_hk:
+                best_idx = found_hk[st]
+                break
+        else:
+            if found_hk:
+                best_idx = next(iter(found_hk.values()))
+        _PINGFANG_HK_INDEX_CACHE[base_path] = best_idx
+        return best_idx
 
 
 def _parse_font_spec(font_spec: str) -> tuple[str, Optional[int], Optional[str]]:
@@ -127,8 +140,7 @@ def _is_latin_only_font(font_spec: Optional[str]) -> bool:
     return any(k in low for k in ("sfns", "helveticaneue", "avenir", "inter", "sf-pro", "sfpro", "arial"))
 
 
-@lru_cache(maxsize=128)
-def _load_hk_font_cached(
+def _load_hk_font_uncached(
     font_path: Optional[str],
     font_size: int,
     prefer_english: bool,
@@ -195,6 +207,28 @@ def _load_hk_font_cached(
         return ImageFont.load_default()
 
 
+def _get_thread_font_loader():
+    """Return a per-thread LRU cache of FreeTypeFont instances so FT_Face handles are never shared across threads."""
+    loader = getattr(_FONT_TLS, "loader", None)
+    if loader is None:
+        loader = lru_cache(maxsize=128)(_load_hk_font_uncached)
+        _FONT_TLS.loader = loader
+    return loader
+
+
+def _load_hk_font_cached(
+    font_path: Optional[str],
+    font_size: int,
+    prefer_english: bool,
+    script_key: str,
+) -> ImageFont.FreeTypeFont:
+    return _get_thread_font_loader()(font_path, font_size, prefer_english, script_key)
+
+
+_load_hk_font_cached.cache_info = lambda: _get_thread_font_loader().cache_info()  # type: ignore[attr-defined]
+_load_hk_font_cached.cache_clear = lambda: _get_thread_font_loader().cache_clear()  # type: ignore[attr-defined]
+
+
 def _load_hk_font(
     font_path: Optional[str],
     font_size: int,
@@ -202,7 +236,7 @@ def _load_hk_font(
     prefer_english: bool = False,
     text: str = "",
 ) -> ImageFont.FreeTypeFont:
-    """Load a cached FreeType font, supporting PingFang HK TTC, '#index' TTC faces, and '@Variation' variable fonts.
+    """Load a thread-local cached FreeType font, supporting PingFang HK TTC, '#index' TTC faces, and '@Variation' variable fonts.
 
     Automatically falls back to PingFang HK if CJK characters are present and a Latin-only font was requested.
     """
@@ -1015,7 +1049,7 @@ def render_subtitle_overlay_png(
         sub_anim_elapsed=sub_anim_elapsed,
         overlay_anim_elapsed=overlay_anim_elapsed,
     )
-    img.save(out_path, format="PNG")
+    img.save(out_path, format="PNG", compress_level=1)
 
 
 def render_subtitle_overlay_bytes(

@@ -3,6 +3,7 @@
 import { $, api, confirmDialog, escapeHtml, state, syncQuickControlsFromSettings, toast } from "./state.js";
 
 let reloadModelsHook = async () => {};
+let glossaryDirty = false;
 
 // --- Glossary Modal ---
 
@@ -11,6 +12,7 @@ export function openGlossaryModal() {
   $("glossaryUseBuiltin").checked = g.use_builtin_hk_fixes;
   $("glossaryHints").value = (g.prompt_hints || []).join("、");
   renderGlossaryRules(structuredClone(g.rules || []));
+  glossaryDirty = false;
   $("glossaryModal").classList.remove("hidden");
 }
 
@@ -46,6 +48,7 @@ export function renderGlossaryRules(rules) {
     row.querySelector("button").addEventListener("click", () => {
       const liveRows = collectRawGlossaryRowsFromModal();
       liveRows.splice(idx, 1);
+      glossaryDirty = true;
       renderGlossaryRules(liveRows);
     });
     list.appendChild(row);
@@ -79,6 +82,35 @@ export function collectGlossaryFromModal() {
     prompt_hints: hints,
     rules,
   };
+}
+
+function triggerGlossaryDownload() {
+  const a = document.createElement("a");
+  a.href = "/api/glossary/export";
+  a.download = "hksrt_glossary.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+export async function saveGlossary({ closeOnSuccess = true } = {}) {
+  const data = collectGlossaryFromModal();
+  try {
+    state.glossary = await api("/api/glossary", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    glossaryDirty = false;
+    if (closeOnSuccess) {
+      $("glossaryModal")?.classList.add("hidden");
+    }
+    toast("自訂詞庫已儲存", "ok");
+    return true;
+  } catch (e) {
+    toast(`儲存詞庫失敗：${e.message}`, "err", 5000);
+    return false;
+  }
 }
 
 // --- Settings & Model Manager Modal ---
@@ -389,32 +421,46 @@ export function bindModalEvents({ loadModels } = {}) {
 
   $("btnOpenGlossary").addEventListener("click", openGlossaryModal);
   $("btnEmptyGlossary").addEventListener("click", openGlossaryModal);
+  $("glossaryUseBuiltin")?.addEventListener("change", () => {
+    glossaryDirty = true;
+  });
+  $("glossaryHints")?.addEventListener("input", () => {
+    glossaryDirty = true;
+  });
+  $("glossaryRulesList")?.addEventListener("input", () => {
+    glossaryDirty = true;
+  });
+  $("glossaryRulesList")?.addEventListener("change", () => {
+    glossaryDirty = true;
+  });
   $("btnAddGlossaryRule").addEventListener("click", () => {
     const liveRows = collectRawGlossaryRowsFromModal();
     liveRows.push({ id: `r_${Date.now()}`, source: "", target: "", category: "自訂", enabled: true });
+    glossaryDirty = true;
     renderGlossaryRules(liveRows);
   });
-  $("btnSaveGlossary").addEventListener("click", async () => {
-    const data = collectGlossaryFromModal();
-    try {
-      state.glossary = await api("/api/glossary", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+  $("btnSaveGlossary").addEventListener("click", () => saveGlossary({ closeOnSuccess: true }));
+  $("btnExportGlossary").addEventListener("click", async () => {
+    const exportBtn = $("btnExportGlossary");
+    if (exportBtn?.disabled) return;
+    if (glossaryDirty) {
+      const ok = await confirmDialog({
+        title: "詞庫有未儲存修改",
+        message: "是否先儲存最新詞庫修改，再匯出 JSON？",
+        confirmText: "儲存並匯出",
+        cancelText: "取消",
+        danger: false,
       });
-      $("glossaryModal").classList.add("hidden");
-      toast("自訂詞庫已儲存", "ok");
-    } catch (e) {
-      toast(`儲存詞庫失敗：${e.message}`, "err", 5000);
+      if (!ok) return;
+      if (exportBtn) exportBtn.disabled = true;
+      try {
+        const saved = await saveGlossary({ closeOnSuccess: false });
+        if (!saved) return;
+      } finally {
+        if (exportBtn) exportBtn.disabled = false;
+      }
     }
-  });
-  $("btnExportGlossary").addEventListener("click", () => {
-    const a = document.createElement("a");
-    a.href = "/api/glossary/export";
-    a.download = "hksrt_glossary.json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    triggerGlossaryDownload();
   });
   $("btnImportGlossary").addEventListener("click", () => $("glossaryFileInput").click());
   $("glossaryFileInput").addEventListener("change", async (e) => {
@@ -425,6 +471,7 @@ export function bindModalEvents({ loadModels } = {}) {
       $("glossaryUseBuiltin").checked = parsed.use_builtin_hk_fixes ?? true;
       $("glossaryHints").value = (parsed.prompt_hints || []).join("、");
       renderGlossaryRules(parsed.rules || []);
+      glossaryDirty = true;
       toast("已載入詞庫 JSON，按「儲存詞庫設定」即可套用", "ok");
     } catch {
       toast("無效嘅詞庫 JSON 檔案", "err");
