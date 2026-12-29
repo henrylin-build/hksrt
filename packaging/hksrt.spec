@@ -136,6 +136,7 @@ hiddenimports = [
     "mlx_audio.stt",
     "mlx_audio.stt.utils",
     "mlx_audio.stt.generate",
+    "mlx_audio.stt.models.base",
     "tiktoken",
     "tiktoken_ext",
     "tiktoken_ext.openai_public",
@@ -151,7 +152,7 @@ def _discover_submodules_from_fs(search_root: Path, pkg_name: str) -> list[str]:
     """Walk .py files on disk without importing the package (avoids Metal GPU crashes in headless/SSH builds)."""
     pkg_dir = search_root / Path(*pkg_name.split("."))
     if not pkg_dir.is_dir():
-        return []
+        return [pkg_name] if pkg_dir.with_suffix(".py").is_file() else []
     found: list[str] = [pkg_name]
     for py_file in sorted(pkg_dir.rglob("*.py")):
         if "__pycache__" in py_file.parts:
@@ -186,7 +187,6 @@ _fs_subpkg_targets = [
     (venv_sp, "mlx_audio.stt.models.qwen3_asr"),
     (venv_sp, "mlx_audio.stt.models.qwen3_forced_aligner"),
     (venv_sp, "mlx_audio.stt.models.whisper"),
-    (venv_sp, "mlx_audio.stt.models.base"),
 ]
 for _root, _pkg in _fs_subpkg_targets:
     hiddenimports += _discover_submodules_from_fs(_root, _pkg)
@@ -198,6 +198,7 @@ for _required_mod in (
     "mlx_whisper",
     "mlx_audio.stt.models.qwen3_asr",
     "mlx_audio.stt.models.qwen3_forced_aligner",
+    "mlx_audio.stt.models.base",
 ):
     if _required_mod not in hiddenimports:
         raise SystemExit(f"FATAL: packaging/hksrt.spec missing required hiddenimport: {_required_mod}")

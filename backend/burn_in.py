@@ -333,23 +333,23 @@ def burn_in_hardsubs(
             ]
             # Redirect stderr to a file inside tmp_dir to prevent OS pipe-buffer deadlock on long videos
             with stderr_log.open("w+", encoding="utf-8", errors="replace") as err_f:
-                proc = subprocess.Popen(
+                with subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=err_f,
                     text=True,
-                )
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    line = line.strip()
-                    if line.startswith("out_time_ms=") and progress_cb:
-                        try:
-                            out_sec = int(line.split("=", 1)[1]) / 1_000_000.0
-                            pct = 0.32 + 0.66 * min(1.0, max(0.0, out_sec / duration))
-                            progress_cb(pct, f"正在燒錄硬字幕 ({int(pct * 100)}%)...")
-                        except Exception:
-                            pass
-                rc = proc.wait()
+                ) as proc:
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        line = line.strip()
+                        if line.startswith("out_time_ms=") and progress_cb:
+                            try:
+                                out_sec = int(line.split("=", 1)[1]) / 1_000_000.0
+                                pct = 0.32 + 0.66 * min(1.0, max(0.0, out_sec / duration))
+                                progress_cb(pct, f"正在燒錄硬字幕 ({int(pct * 100)}%)...")
+                            except Exception:
+                                pass
+                    rc = proc.wait()
                 err_f.flush()
                 err_f.seek(0)
                 stderr_out = err_f.read()

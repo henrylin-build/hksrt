@@ -101,8 +101,8 @@ function formatDownloadMeta(dl) {
 
 function getEffectiveDownloadState(model) {
   const live = state.modelDownloads?.[model.id];
-  if (live && live.status && live.status !== "idle") return live;
-  if (model.download && model.download.status && model.download.status !== "idle") {
+  if (live?.status && live.status !== "idle") return live;
+  if (model.download?.status && model.download.status !== "idle") {
     return model.download;
   }
   return null;

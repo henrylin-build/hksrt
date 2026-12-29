@@ -249,7 +249,7 @@ export function buildTextOutlineShadow(strokePx, strokeColor = "#000000", shadow
   if (strokePx > 0) {
     const r = Math.min(2.6, Math.max(0.6, strokePx));
     const rv = r.toFixed(2);
-    const d = (r * 0.707).toFixed(2);
+    const d = (r * Math.SQRT1_2).toFixed(2);
     const col = strokeColor || "#000000";
     layers.push(
       `0 -${rv}px 0 ${col}`,
