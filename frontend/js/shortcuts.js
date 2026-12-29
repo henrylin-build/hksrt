@@ -9,7 +9,8 @@ export function bindGlobalShortcuts() {
   window.addEventListener("keydown", (e) => {
     const inModal =
       !$("glossaryModal").classList.contains("hidden") ||
-      !$("settingsModal").classList.contains("hidden");
+      !$("settingsModal").classList.contains("hidden") ||
+      !$("confirmModal")?.classList.contains("hidden");
     const activeEl = document.activeElement;
     const isNativeTextField =
       activeEl === $("findInput") ||

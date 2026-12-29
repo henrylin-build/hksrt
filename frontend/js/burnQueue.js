@@ -1,6 +1,6 @@
 /* HKSRT · Hardsub MP4 Queue Sidebar, Dock Tabs & Subtitle File Export */
 
-import { $, api, escapeHtml, formatBytes, showBanner, state, toast } from "./state.js";
+import { $, api, confirmDialog, escapeHtml, formatBytes, showBanner, state, toast } from "./state.js";
 import { emit } from "./bus.js";
 import { getStyleLabel } from "./cueUtils.js";
 import { RESOLUTION_PRESETS, flushSaveBurnOptions, getBurnOptionsFromUI } from "./burnOptions.js";
@@ -122,7 +122,14 @@ export function renderBurnQueue() {
     const delBtn = card.querySelector("[data-burn-del]");
     if (delBtn) {
       delBtn.addEventListener("click", async () => {
-        if (!confirm(`確定刪除已匯出嘅「${job.filename}」？`)) return;
+        const ok = await confirmDialog({
+          title: "刪除硬字幕影片",
+          message: `確定刪除已匯出嘅「${job.filename}」？`,
+          confirmText: "確定刪除",
+          cancelText: "取消",
+          danger: true,
+        });
+        if (!ok) return;
         try {
           await api(
             `/api/projects/${encodeURIComponent(job.project_id)}/hardsubs/${encodeURIComponent(job.filename)}`,
@@ -221,9 +228,14 @@ export function bindBurnQueueEvents() {
     if (!clearable.length) return;
     const totalBytes = clearable.reduce((acc, j) => acc + (j.size_bytes || 0), 0);
     const sizeHint = totalBytes ? `，約 ${formatBytes(totalBytes)}` : "";
-    if (!confirm(`確定清空所有已燒錄完成嘅硬字幕 MP4（共 ${clearable.length} 條${sizeHint}）？\n進行中或排隊中嘅任務唔會受影響。`)) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: "清空已完成硬字幕影片",
+      message: `確定清空所有已燒錄完成嘅硬字幕 MP4（共 ${clearable.length} 條${sizeHint}）？\n進行中或排隊中嘅任務唔會受影響。`,
+      confirmText: "確定清空",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const res = await api("/api/burn-jobs/completed", { method: "DELETE" });
       await loadBurnJobs();

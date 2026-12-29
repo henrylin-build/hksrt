@@ -4,6 +4,7 @@ import {
   $,
   STATUS_LABELS,
   api,
+  confirmDialog,
   escapeHtml,
   formatDurationShort,
   formatFps,
@@ -466,13 +467,18 @@ async function startProjectTranscribe({
   const styleLabel = styleOpt?.textContent || targetStyle;
   const hasExisting = (state.activeProject.cues || []).length > 0;
   if (hasExisting) {
-    const ok = confirm(
-      `確定要重新辨識字幕？\n\n` +
-      `• 原聲語言：${langLabel}\n` +
-      `• 生成風格：${styleLabel}\n\n` +
-      `重新辨識會覆蓋目前所有已手動修改嘅字幕（包括專有名詞）。系統會自動先備份目前版本，之後可按「🕒 備份」一鍵還原。`
-    );
-    if (!ok) return;
+    const ok = await confirmDialog({
+      title: "重新辨識字幕",
+      message:
+        `確定要重新辨識字幕？\n\n` +
+        `• 原聲語言：${langLabel}\n` +
+        `• 生成風格：${styleLabel}\n\n` +
+        `重新辨識會覆蓋目前所有已手動修改嘅字幕（包括專有名詞）。系統會自動先備份目前版本，之後可按「🕒 備份」一鍵還原。`,
+      confirmText: "開始重新辨識",
+      cancelText: "取消",
+      danger: false,
+    });
+    if (!ok || !state.activeProject) return;
   }
   transcribeInFlight = true;
   try {
@@ -819,8 +825,16 @@ function bindProjectEvents() {
 
   $("btnDeleteProject").addEventListener("click", async () => {
     if (!state.activeProject) return;
-    if (!confirm(`確定刪除項目「${state.activeProject.name}」及相關字幕？`)) return;
     const id = state.activeProject.id;
+    const name = state.activeProject.name;
+    const ok = await confirmDialog({
+      title: "刪除項目",
+      message: `確定刪除項目「${name}」及相關字幕？\n此操作無法復原。`,
+      confirmText: "確定刪除",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!ok || !state.activeProject || state.activeProject.id !== id) return;
 
     // Cancel all pending debounced saves so they cannot fire against the deleted or next project
     if (state.saveTimer) {
@@ -887,9 +901,41 @@ function bindProjectEvents() {
   });
 }
 
+// --- Tauri Native Bridge Events ---
+
+function showToast(message, type = "info", durationMs = 3600) {
+  const normalized =
+    type === "success" || type === "ok"
+      ? "ok"
+      : type === "error" || type === "err" || type === "danger"
+        ? "err"
+        : type === "warning" || type === "warn"
+          ? "warn"
+          : "info";
+  toast(message, normalized, durationMs);
+}
+
+function bindTauriBridgeEvents() {
+  window.addEventListener("hksrt:toast", (e) => {
+    const detail = e?.detail;
+    if (typeof detail === "string") {
+      if (detail.trim()) showToast(detail, "info");
+      return;
+    }
+    if (detail && typeof detail === "object") {
+      const msg = String(detail.message || detail.text || "").trim();
+      if (!msg) return;
+      const type = detail.type || detail.kind || "info";
+      const duration = Number(detail.durationMs) || 3600;
+      showToast(msg, type, duration);
+    }
+  });
+}
+
 // --- Bootstrap ---
 
 async function init() {
+  bindTauriBridgeEvents();
   bindProjectEvents();
   bindPlayerEvents();
   bindGlobalShortcuts();

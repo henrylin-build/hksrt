@@ -1,6 +1,6 @@
 /* HKSRT · Glossary Modal & Settings / Model Manager Modal */
 
-import { $, api, escapeHtml, state, syncQuickControlsFromSettings, toast } from "./state.js";
+import { $, api, confirmDialog, escapeHtml, state, syncQuickControlsFromSettings, toast } from "./state.js";
 
 let reloadModelsHook = async () => {};
 
@@ -274,9 +274,14 @@ function renderModelList(containerId, list, { selectable = true, groupName = "",
     if (delBtn) {
       delBtn.addEventListener("click", async () => {
         const sizeLabel = m.cached_size ? ` (${m.cached_size})` : "";
-        if (!confirm(`確定刪除本機模型「${m.name}」${sizeLabel} 以釋放硬碟空間？\n之後如有需要，隨時可以一鍵重新下載。`)) {
-          return;
-        }
+        const ok = await confirmDialog({
+          title: "刪除本機 AI 模型",
+          message: `確定刪除本機模型「${m.name}」${sizeLabel} 以釋放硬碟空間？\n之後如有需要，隨時可以一鍵重新下載。`,
+          confirmText: "確定刪除",
+          cancelText: "取消",
+          danger: true,
+        });
+        if (!ok) return;
         delBtn.disabled = true;
         delBtn.textContent = "刪除中...";
         try {
@@ -404,14 +409,12 @@ export function bindModalEvents({ loadModels } = {}) {
     }
   });
   $("btnExportGlossary").addEventListener("click", () => {
-    const data = collectGlossaryFromModal();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url;
+    a.href = "/api/glossary/export";
     a.download = "hksrt_glossary.json";
+    document.body.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    a.remove();
   });
   $("btnImportGlossary").addEventListener("click", () => $("glossaryFileInput").click());
   $("glossaryFileInput").addEventListener("change", async (e) => {
@@ -433,13 +436,14 @@ export function bindModalEvents({ loadModels } = {}) {
   $("btnClearAllModels")?.addEventListener("click", async () => {
     const storage = state.models?.storage;
     if (!storage?.cached_count) return;
-    if (
-      !confirm(
-        `確定清空全部 ${storage.cached_count} 個已下載嘅本機 AI 模型（共釋放 ${storage.total_size}）？\n日後使用語音辨識或 AI 校對時會自動重新下載。`
-      )
-    ) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: "清空全部本機 AI 模型",
+      message: `確定清空全部 ${storage.cached_count} 個已下載嘅本機 AI 模型（共釋放 ${storage.total_size}）？\n日後使用語音辨識或 AI 校對時會自動重新下載。`,
+      confirmText: "清空全部模型",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!ok) return;
     const btn = $("btnClearAllModels");
     btn.disabled = true;
     btn.textContent = "清理中...";
@@ -491,6 +495,7 @@ export function bindModalEvents({ loadModels } = {}) {
     btn.addEventListener("click", () => $(btn.dataset.closeModal).classList.add("hidden"));
   });
   document.querySelectorAll(".modal").forEach((m) => {
+    if (m.id === "confirmModal") return;
     m.addEventListener("click", (e) => {
       if (e.target === m) m.classList.add("hidden");
     });

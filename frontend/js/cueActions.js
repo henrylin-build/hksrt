@@ -4,6 +4,7 @@ import {
   $,
   STYLE_NAMES,
   api,
+  confirmDialog,
   formatDurationShort,
   formatFps,
   hideBanner,
@@ -135,6 +136,7 @@ export function addCueAtCurrentTime() {
   state.activeProject.cues.push(cue);
   state.activeProject.cues.sort((a, b) => a.start - b.start);
   renderCueList();
+  emit("cue:scroll-to", { cueId: cue.id, behavior: "smooth", block: "center" });
   scheduleSaveCues();
   emit("waveform:draw");
   emit("overlay:update");
@@ -498,9 +500,14 @@ export async function triggerPureWrittenTranslate() {
   const cues = state.activeProject.cues || [];
   const hasTranslated = cues.some((c) => (c.translated_text || "").trim());
   if (hasTranslated) {
-    const ok = confirm(
-      "目前「譯文／純中文書面語」軌道已有內容，重新轉換會覆蓋此軌道（廣東話口語、港式書面語及英文字幕會完整保留，系統亦會先自動備份）。確定繼續？"
-    );
+    const ok = await confirmDialog({
+      title: "覆蓋純中文書面語軌道",
+      message:
+        "目前「譯文／純中文書面語」軌道已有內容，重新轉換會覆蓋此軌道（廣東話口語、港式書面語及英文字幕會完整保留，系統亦會先自動備份）。確定繼續？",
+      confirmText: "繼續轉換",
+      cancelText: "取消",
+      danger: false,
+    });
     if (!ok) return false;
   }
 
@@ -567,9 +574,14 @@ export async function triggerDirectTranslate() {
     targetLang.toLowerCase() === "en" &&
     cues.some((c) => (c.english_text || "").trim())
   ) {
-    const ok = confirm(
-      "目前已經有英文字幕，對譯成英文將會覆蓋現有「英文」軌道（系統會先自動建立備份，可按「🕒 備份」還原）。確定繼續？"
-    );
+    const ok = await confirmDialog({
+      title: "覆蓋現有英文字幕",
+      message:
+        "目前已經有英文字幕，對譯成英文將會覆蓋現有「英文」軌道（系統會先自動建立備份，可按「🕒 備份」還原）。確定繼續？",
+      confirmText: "繼續對譯",
+      cancelText: "取消",
+      danger: false,
+    });
     if (!ok) return;
   }
 
@@ -604,15 +616,34 @@ export async function triggerConversion(direction) {
   const hasWritten = cues.some((c) => (c.written_text || "").trim());
 
   if (direction === "to_english" && hasEn) {
-    const ok = confirm(
-      "目前已經有英文字幕（包括你可能已修改嘅專有名詞），重新翻譯成英文會覆蓋現有英文字幕。\n系統會先自動備份目前版本，確定要繼續？"
-    );
+    const ok = await confirmDialog({
+      title: "覆蓋現有英文字幕",
+      message:
+        "目前已經有英文字幕（包括你可能已修改嘅專有名詞），重新翻譯成英文會覆蓋現有英文字幕。\n系統會先自動備份目前版本，確定要繼續？",
+      confirmText: "繼續翻譯",
+      cancelText: "取消",
+      danger: false,
+    });
     if (!ok) return false;
   } else if (direction === "english_to_spoken" && hasSpoken && hasEn) {
-    const ok = confirm("目前已經有粵語口語字幕，重新由英文翻譯會覆蓋現有口語軌道（英文字幕會完整保留，系統亦會先自動備份）。確定繼續？");
+    const ok = await confirmDialog({
+      title: "覆蓋粵語口語軌道",
+      message:
+        "目前已經有粵語口語字幕，重新由英文翻譯會覆蓋現有口語軌道（英文字幕會完整保留，系統亦會先自動備份）。確定繼續？",
+      confirmText: "繼續翻譯",
+      cancelText: "取消",
+      danger: false,
+    });
     if (!ok) return false;
   } else if (direction === "spoken_to_written" && hasWritten && cues.some((c) => c.written_text && c.written_text !== c.spoken_text)) {
-    const ok = confirm("目前已經有港式書面語字幕，重新轉換會覆蓋現有書面語軌道（其他語言軌道會完整保留，系統亦會先自動備份）。確定繼續？");
+    const ok = await confirmDialog({
+      title: "覆蓋港式書面語軌道",
+      message:
+        "目前已經有港式書面語字幕，重新轉換會覆蓋現有書面語軌道（其他語言軌道會完整保留，系統亦會先自動備份）。確定繼續？",
+      confirmText: "繼續轉換",
+      cancelText: "取消",
+      danger: false,
+    });
     if (!ok) return false;
   }
 

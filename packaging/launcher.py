@@ -33,21 +33,34 @@ def _configure_frozen_env() -> Path:
             os.environ["HF_HOME"] = str(models_dir)
         # Ensure bundled static ffmpeg/ffprobe are also visible on PATH for any subprocesses
         meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        exe_parent = Path(sys.executable).resolve().parent
         bin_candidates = [
             meipass / "bin",
-            Path(sys.executable).resolve().parent.parent / "Resources" / "bin",
-            Path(sys.executable).resolve().parent.parent / "Frameworks" / "bin",
+            exe_parent / "_internal" / "bin",
+            exe_parent / "bin",
+            exe_parent.parent / "Resources" / "bin",
+            exe_parent.parent / "Frameworks" / "bin",
         ]
         prepend = [str(p) for p in bin_candidates if p.is_dir()]
         if prepend:
             cur_path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             os.environ["PATH"] = os.pathsep.join(prepend + [cur_path])
 
-    return logs_dir / "hksrt.log"
+    custom_log = os.environ.get("HKSRT_LOG_FILE")
+    if custom_log:
+        custom_path = Path(custom_log).expanduser()
+        custom_path.parent.mkdir(parents=True, exist_ok=True)
+        return custom_path
+    return logs_dir / "backend.log"
 
 
 def _setup_logging(log_file: Path) -> None:
-    handlers: list[logging.Handler] = [logging.FileHandler(log_file, mode="w", encoding="utf-8")]
+    handlers: list[logging.Handler] = []
+    # When launched as a Tauri sidecar, Tauri already redirects stdout/stderr to backend.log.
+    # Avoid opening a competing FileHandler(mode="w") that would duplicate or truncate log output.
+    stderr_only = os.environ.get("HKSRT_LOG_STDERR_ONLY", "").strip().lower() in ("1", "true", "yes")
+    if not stderr_only or sys.stderr is None:
+        handlers.append(logging.FileHandler(log_file, mode="w", encoding="utf-8"))
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(
@@ -85,9 +98,6 @@ def _open_browser_when_ready(url: str, health_url: str, stop_event: threading.Ev
 
 def main() -> None:
     multiprocessing.freeze_support()
-    log_file = _configure_frozen_env()
-    _setup_logging(log_file)
-    logger = logging.getLogger("hksrt.launcher")
 
     parser = argparse.ArgumentParser(description="HKSRT Local Subtitle Workstation")
     parser.add_argument("--host", default="127.0.0.1")
@@ -95,7 +105,13 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web UI")
     args, _unknown = parser.parse_known_args()
 
-    port = _find_available_port(args.host, args.port)
+    log_file = _configure_frozen_env()
+    _setup_logging(log_file)
+    logger = logging.getLogger("hksrt.launcher")
+
+    # When launched headless/managed (e.g. Tauri sidecar with --no-browser), bind the requested
+    # port directly so the parent launcher's health poll targets the exact listening port.
+    port = args.port if args.no_browser else _find_available_port(args.host, args.port)
     url = f"http://{args.host}:{port}/"
     health_url = f"http://{args.host}:{port}/api/health"
     logger.info("Starting HKSRT on %s (frozen=%s)", url, getattr(sys, "frozen", False))
@@ -112,13 +128,16 @@ def main() -> None:
             daemon=True,
         ).start()
 
-    config = uvicorn.Config(
-        app=app,
-        host=args.host,
-        port=port,
-        log_level="info",
-        access_log=False,
-    )
+    uvicorn_kwargs: dict[str, object] = {
+        "app": app,
+        "host": args.host,
+        "port": port,
+        "log_level": "info",
+        "access_log": False,
+    }
+    if sys.stderr is None:
+        uvicorn_kwargs["log_config"] = None
+    config = uvicorn.Config(**uvicorn_kwargs)
     server = uvicorn.Server(config)
 
     def _handle_sig(_signum, _frame):

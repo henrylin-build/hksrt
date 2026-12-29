@@ -12,6 +12,9 @@ from typing import Optional
 from .config import RESOLUTION_PRESETS, resolve_ffmpeg_binaries
 from .models import MediaInfo
 
+# Compat alias for Tauri / PR #7 callers
+find_ffmpeg_bins = resolve_ffmpeg_binaries
+
 
 def _ensure_ffmpeg() -> tuple[str, str]:
     ffmpeg, ffprobe = resolve_ffmpeg_binaries()

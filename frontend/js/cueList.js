@@ -1,4 +1,4 @@
-/* HKSRT · Cue List Rendering, Empty-Track Hint & O(1) Single-Card Highlight Picker */
+/* HKSRT · Virtualized Cue List Rendering, O(1) Active Highlight & Single-Card Highlight Picker */
 
 import {
   $,
@@ -13,9 +13,388 @@ import { emit, on } from "./bus.js";
 import { getStyleLabel, resolveCueLines } from "./cueUtils.js";
 import { pushUndoSnapshot, recordTypingBurst, resetEditBursts } from "./history.js";
 
+const VIRTUAL_CUE_THRESHOLD = 80;
+const VIRTUAL_OVERSCAN = 8;
+const CARD_GAP_PX = 7;
+const EST_SINGLE_CARD_HEIGHT = 96;
+const EST_DUAL_CARD_HEIGHT = 138;
+const EST_HIGHLIGHT_BAR_HEIGHT = 28;
+const EST_HIGHLIGHT_PICKER_HEIGHT = 92;
+
 const openHighlightPickerIds = new Set();
 
+const cueListState = {
+  virtualEnabled: false,
+  projectId: null,
+  style: null,
+  trackEl: null,
+  topSpacerEl: null,
+  itemsEl: null,
+  bottomSpacerEl: null,
+  heightCache: new Map(), // cueId -> measured card height (px)
+  heights: new Float64Array(0),
+  offsets: new Float64Array(0),
+  totalHeight: 0,
+  renderedStart: -1,
+  renderedEnd: -1,
+  mountedCards: new Map(), // cueId -> HTMLElement
+  cueIndexById: new Map(), // cueId -> index in proj.cues
+  lastActiveCueId: null,
+  scrollRafId: null,
+  textareaRafId: null,
+  pendingTextareas: new Set(),
+  cardResizeObserver: null,
+  containerResizeObserver: null,
+  lastContainerWidth: 0,
+  scrollBound: false,
+};
+
+function isDualFieldStyle(style) {
+  return (
+    style === "bilingual" ||
+    style === "spoken_en" ||
+    style === "written_en" ||
+    style === "source_translated"
+  );
+}
+
+function estimateCueCardHeight(cue, style) {
+  let h = isDualFieldStyle(style) ? EST_DUAL_CARD_HEIGHT : EST_SINGLE_CARD_HEIGHT;
+  if (Array.isArray(cue.highlights) && cue.highlights.length > 0) {
+    h += EST_HIGHLIGHT_BAR_HEIGHT;
+  }
+  if (openHighlightPickerIds.has(cue.id)) {
+    h += EST_HIGHLIGHT_PICKER_HEIGHT;
+  }
+  return h;
+}
+
+function scheduleTextareaResize(ta) {
+  cueListState.pendingTextareas.add(ta);
+  if (cueListState.textareaRafId !== null) return;
+  const flush = () => {
+    cueListState.textareaRafId = null;
+    const pending = Array.from(cueListState.pendingTextareas);
+    cueListState.pendingTextareas.clear();
+    for (const el of pending) {
+      if (el.isConnected) autoResizeTextarea(el);
+    }
+  };
+  if (typeof requestAnimationFrame === "function") {
+    cueListState.textareaRafId = requestAnimationFrame(flush);
+  } else {
+    flush();
+  }
+}
+
+function rebuildVirtualMetrics(cues, style) {
+  const n = cues.length;
+  cueListState.cueIndexById.clear();
+  if (cueListState.heights.length < n) {
+    cueListState.heights = new Float64Array(n);
+  }
+  if (cueListState.offsets.length < n + 1) {
+    cueListState.offsets = new Float64Array(n + 1);
+  }
+  const heights = cueListState.heights;
+  const offsets = cueListState.offsets;
+  offsets[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const cue = cues[i];
+    cueListState.cueIndexById.set(cue.id, i);
+    const h = cueListState.heightCache.get(cue.id) ?? estimateCueCardHeight(cue, style);
+    heights[i] = h;
+    offsets[i + 1] = offsets[i] + h + CARD_GAP_PX;
+  }
+  cueListState.totalHeight = n > 0 ? offsets[n] - CARD_GAP_PX : 0;
+}
+
+function findCueIndexAtOffset(offsets, n, targetY) {
+  if (n <= 0 || targetY <= 0) return 0;
+  if (targetY >= offsets[n]) return n - 1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= targetY) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function getTrackTopOffset(container) {
+  if (!container || !cueListState.trackEl) return 0;
+  return cueListState.trackEl.offsetTop || 0;
+}
+
+function getFocusedCueIdInContainer(container) {
+  const active = document.activeElement;
+  if (!active || !container?.contains(active)) return null;
+  const card = active.closest(".cue-card");
+  return card?.dataset?.cueId || null;
+}
+
+function captureContainerFocus(container) {
+  const active = document.activeElement;
+  if (!active || !container?.contains(active)) return null;
+  const card = active.closest(".cue-card");
+  if (!card?.dataset?.cueId) return null;
+  const isCustomHl = Boolean(active.closest(".hl-custom-row"));
+  const field = active.dataset?.field || "";
+  const tagName = active.tagName;
+  const canSelect = tagName === "TEXTAREA" || tagName === "INPUT";
+  return {
+    cueId: card.dataset.cueId,
+    tagName,
+    field,
+    isCustomHl,
+    selStart: canSelect ? active.selectionStart : null,
+    selEnd: canSelect ? active.selectionEnd : null,
+  };
+}
+
+function restoreContainerFocus(saved) {
+  if (!saved) return;
+  const card = cueListState.mountedCards.get(saved.cueId);
+  if (!card?.isConnected) return;
+  let target = null;
+  if (saved.isCustomHl) {
+    target = card.querySelector(".hl-custom-row input");
+  } else if (saved.field && saved.tagName === "TEXTAREA") {
+    target = card.querySelector(`textarea.cue-textarea[data-field="${CSS.escape(saved.field)}"]`);
+  } else if (saved.field && saved.tagName === "INPUT") {
+    target = card.querySelector(`input.time-input[data-field="${CSS.escape(saved.field)}"]`);
+  }
+  if (!target) return;
+  try {
+    target.focus({ preventScroll: true });
+    if (typeof saved.selStart === "number" && typeof saved.selEnd === "number") {
+      target.setSelectionRange(saved.selStart, saved.selEnd);
+    }
+  } catch (_) {}
+}
+
+function updateVirtualSpacers(n) {
+  if (!cueListState.virtualEnabled || !cueListState.topSpacerEl || !cueListState.bottomSpacerEl) return;
+  const start = cueListState.renderedStart;
+  const end = cueListState.renderedEnd;
+  if (n <= 0 || start < 0 || end < start) {
+    cueListState.topSpacerEl.style.height = "0px";
+    cueListState.bottomSpacerEl.style.height = "0px";
+    return;
+  }
+  const topH = Math.max(0, cueListState.offsets[start]);
+  const bottomH = Math.max(0, cueListState.offsets[n] - cueListState.offsets[end + 1]);
+  cueListState.topSpacerEl.style.height = `${topH}px`;
+  cueListState.bottomSpacerEl.style.height = `${bottomH}px`;
+
+  // Keep any pinned offscreen focused card positioned at its exact vertical offset
+  const itemsEl = cueListState.itemsEl;
+  if (itemsEl) {
+    for (const child of itemsEl.children) {
+      if (child.classList.contains("cue-card-pinned")) {
+        const idx = cueListState.cueIndexById.get(child.dataset.cueId);
+        if (idx !== undefined) {
+          child.style.top = `${cueListState.offsets[idx]}px`;
+        }
+      }
+    }
+  }
+}
+
+function ensureCardResizeObserver() {
+  if (cueListState.cardResizeObserver || typeof ResizeObserver === "undefined") {
+    return cueListState.cardResizeObserver;
+  }
+  cueListState.cardResizeObserver = new ResizeObserver((entries) => {
+    if (!cueListState.virtualEnabled) return;
+    const proj = state.activeProject;
+    const cues = proj?.cues;
+    const container = $("cueList");
+    if (!cues?.length || !container) return;
+
+    const trackTop = getTrackTopOffset(container);
+    const relScrollTop = Math.max(0, container.scrollTop - trackTop);
+    let anyChanged = false;
+    let aboveViewportDelta = 0;
+
+    for (const entry of entries) {
+      const card = entry.target;
+      if (!card.isConnected) continue;
+      const cueId = card.dataset?.cueId;
+      if (!cueId) continue;
+      const idx = cueListState.cueIndexById.get(cueId);
+      if (idx === undefined || idx >= cues.length) continue;
+
+      const measured = Math.round(
+        entry.borderBoxSize?.[0]?.blockSize || card.offsetHeight || entry.contentRect.height
+      );
+      if (!measured || measured < 20) continue;
+
+      const prevH = cueListState.heights[idx];
+      if (Math.abs(measured - prevH) > 0.5) {
+        cueListState.heightCache.set(cueId, measured);
+        if (
+          !card.classList.contains("cue-card-pinned") &&
+          cueListState.offsets[idx + 1] <= relScrollTop
+        ) {
+          aboveViewportDelta += measured - prevH;
+        }
+        anyChanged = true;
+      }
+    }
+
+    if (anyChanged) {
+      rebuildVirtualMetrics(cues, state.activeStyle);
+      updateVirtualSpacers(cues.length);
+      if (aboveViewportDelta !== 0 && container.scrollTop > 0) {
+        container.scrollTop = Math.max(0, container.scrollTop + aboveViewportDelta);
+      }
+    }
+  });
+  return cueListState.cardResizeObserver;
+}
+
+function teardownVirtualDom() {
+  if (cueListState.scrollRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(cueListState.scrollRafId);
+    cueListState.scrollRafId = null;
+  }
+  if (cueListState.cardResizeObserver) {
+    cueListState.cardResizeObserver.disconnect();
+  }
+  cueListState.virtualEnabled = false;
+  cueListState.trackEl = null;
+  cueListState.topSpacerEl = null;
+  cueListState.itemsEl = null;
+  cueListState.bottomSpacerEl = null;
+  cueListState.renderedStart = -1;
+  cueListState.renderedEnd = -1;
+  cueListState.mountedCards.clear();
+  cueListState.cueIndexById.clear();
+}
+
+function syncVirtualWindow(scrollTopOverride = null) {
+  if (!cueListState.virtualEnabled) return;
+  const container = $("cueList");
+  const proj = state.activeProject;
+  const cues = proj?.cues;
+  const itemsEl = cueListState.itemsEl;
+  if (!container || !cues?.length || !itemsEl) return;
+
+  const n = cues.length;
+  const trackTop = getTrackTopOffset(container);
+  const effectiveScrollTop = scrollTopOverride !== null ? scrollTopOverride : container.scrollTop;
+  const relTop = Math.max(0, effectiveScrollTop - trackTop);
+  const viewportH = container.clientHeight || 600;
+
+  const visStart = findCueIndexAtOffset(cueListState.offsets, n, relTop);
+  const visEnd = findCueIndexAtOffset(cueListState.offsets, n, relTop + viewportH);
+  const startIdx = Math.max(0, visStart - VIRTUAL_OVERSCAN);
+  const endIdx = Math.min(n - 1, visEnd + VIRTUAL_OVERSCAN);
+
+  const focusedCueId = getFocusedCueIdInContainer(container);
+  const ro = ensureCardResizeObserver();
+
+  // Pass 1: unmount cards outside [startIdx, endIdx], pinning any focused card in-place without relocating it
+  for (const child of Array.from(itemsEl.children)) {
+    const cid = child.dataset.cueId;
+    const cIdx = cueListState.cueIndexById.get(cid);
+    const inWindow = cIdx !== undefined && cIdx >= startIdx && cIdx <= endIdx;
+    if (inWindow) {
+      child.dataset.cueIndex = String(cIdx);
+      if (child.classList.contains("cue-card-pinned")) {
+        child.classList.remove("cue-card-pinned");
+        child.style.top = "";
+      }
+    } else if (cid && cid === focusedCueId && cIdx !== undefined) {
+      child.dataset.cueIndex = String(cIdx);
+      child.classList.add("cue-card-pinned");
+      child.style.top = `${cueListState.offsets[cIdx]}px`;
+    } else {
+      if (ro) ro.unobserve(child);
+      if (cid) cueListState.mountedCards.delete(cid);
+      child.remove();
+    }
+  }
+
+  // Pass 2: insert missing cards in strictly ascending cueIndex order without ever moving existing nodes
+  let cursor = itemsEl.firstElementChild;
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    const cue = cues[idx];
+    const existing = cueListState.mountedCards.get(cue.id);
+    if (existing && existing.parentElement === itemsEl) {
+      while (cursor && cursor !== existing) {
+        cursor = cursor.nextElementSibling;
+      }
+      if (cursor === existing) {
+        cursor = cursor.nextElementSibling;
+      }
+      continue;
+    }
+
+    while (cursor && Number(cursor.dataset.cueIndex) < idx) {
+      cursor = cursor.nextElementSibling;
+    }
+
+    const card = buildCueCardElement(cue, idx, proj);
+    cueListState.mountedCards.set(cue.id, card);
+    if (cursor) {
+      itemsEl.insertBefore(card, cursor);
+    } else {
+      itemsEl.appendChild(card);
+    }
+    if (ro) ro.observe(card);
+  }
+
+  cueListState.renderedStart = startIdx;
+  cueListState.renderedEnd = endIdx;
+  updateVirtualSpacers(n);
+}
+
+function bindCueListScrollAndResize() {
+  const container = $("cueList");
+  if (!container || cueListState.scrollBound) return;
+  cueListState.scrollBound = true;
+
+  container.addEventListener(
+    "scroll",
+    () => {
+      if (!cueListState.virtualEnabled) return;
+      if (cueListState.scrollRafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        cueListState.scrollRafId = requestAnimationFrame(() => {
+          cueListState.scrollRafId = null;
+          syncVirtualWindow();
+        });
+      } else {
+        syncVirtualWindow();
+      }
+    },
+    { passive: true }
+  );
+
+  if (typeof ResizeObserver !== "undefined") {
+    cueListState.containerResizeObserver = new ResizeObserver(() => {
+      if (!cueListState.virtualEnabled) return;
+      const proj = state.activeProject;
+      if (!proj?.cues?.length) return;
+      const w = Math.round(container.clientWidth);
+      if (w > 0 && cueListState.lastContainerWidth > 0 && Math.abs(w - cueListState.lastContainerWidth) > 8) {
+        cueListState.heightCache.clear();
+        rebuildVirtualMetrics(proj.cues, state.activeStyle);
+      }
+      if (w > 0) cueListState.lastContainerWidth = w;
+      syncVirtualWindow();
+    });
+    cueListState.containerResizeObserver.observe(container);
+  }
+}
+
 export function clearOpenHighlightPickers() {
+  for (const cid of openHighlightPickerIds) {
+    cueListState.heightCache.delete(cid);
+  }
   openHighlightPickerIds.clear();
 }
 
@@ -115,6 +494,7 @@ function buildCueCardElement(cue, idx, proj) {
   const card = document.createElement("div");
   card.className = `cue-card ${cue.id === state.activeCueId ? "active-cue" : ""}`;
   card.dataset.cueId = cue.id;
+  card.dataset.cueIndex = String(idx);
 
   const top = document.createElement("div");
   top.className = "cue-top";
@@ -161,6 +541,7 @@ function buildCueCardElement(cue, idx, proj) {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
     const act = btn.dataset.act;
+    const curIdx = proj.cues.indexOf(cue);
     if (act === "nudge-start-minus") {
       pushUndoSnapshot("微調字幕時間");
       cue.start = Math.max(0, Number((cue.start - 0.1).toFixed(3)));
@@ -202,15 +583,19 @@ function buildCueCardElement(cue, idx, proj) {
         rerenderCueCard(cue.id);
       }
     } else if (act === "split") {
+      if (curIdx < 0) return;
       pushUndoSnapshot("分割字幕");
-      emit("cues:split", { idx });
+      emit("cues:split", { idx: curIdx });
     } else if (act === "merge") {
+      if (curIdx < 0) return;
       pushUndoSnapshot("合併字幕");
-      emit("cues:merge", { idx });
+      emit("cues:merge", { idx: curIdx });
     } else if (act === "delete") {
+      if (curIdx < 0) return;
       pushUndoSnapshot("刪除字幕");
       openHighlightPickerIds.delete(cue.id);
-      proj.cues.splice(idx, 1);
+      cueListState.heightCache.delete(cue.id);
+      proj.cues.splice(curIdx, 1);
       renderCueList();
       emit("cues:save");
       emit("waveform:draw");
@@ -232,6 +617,7 @@ function buildCueCardElement(cue, idx, proj) {
     }
     const ta = document.createElement("textarea");
     ta.className = "cue-textarea";
+    ta.dataset.field = fieldKey;
     ta.rows = 1;
     ta.placeholder = placeholder;
     ta.value = cue[fieldKey] || "";
@@ -251,7 +637,7 @@ function buildCueCardElement(cue, idx, proj) {
     });
     row.appendChild(ta);
     fields.appendChild(row);
-    requestAnimationFrame(() => autoResizeTextarea(ta));
+    scheduleTextareaResize(ta);
   };
 
   if (state.activeStyle === "spoken") {
@@ -347,15 +733,45 @@ export function rerenderCueCard(cueId) {
   const proj = state.activeProject;
   const container = $("cueList");
   if (!proj || !container) return;
-  const idx = proj.cues.findIndex((c) => c.id === cueId);
-  if (idx < 0) return;
-  const existing = container.querySelector(`.cue-card[data-cue-id="${CSS.escape(cueId)}"]`);
+  const idx = cueListState.cueIndexById.get(cueId) ?? proj.cues.findIndex((c) => c.id === cueId);
+  if (idx < 0 || idx >= proj.cues.length) return;
+
+  cueListState.heightCache.delete(cueId);
+  const existing =
+    cueListState.mountedCards.get(cueId) ||
+    container.querySelector(`.cue-card[data-cue-id="${CSS.escape(cueId)}"]`);
+
   if (!existing) {
-    renderCueList();
+    if (cueListState.virtualEnabled) {
+      rebuildVirtualMetrics(proj.cues, state.activeStyle);
+      updateVirtualSpacers(proj.cues.length);
+    } else {
+      renderCueList();
+    }
+    updateClearHighlightsButton();
     return;
   }
+
+  const wasPinned = existing.classList.contains("cue-card-pinned");
+  const prevTop = existing.style.top;
+  const ro = cueListState.virtualEnabled ? ensureCardResizeObserver() : null;
+  if (ro) ro.unobserve(existing);
+
   const fresh = buildCueCardElement(proj.cues[idx], idx, proj);
+  if (wasPinned) {
+    fresh.classList.add("cue-card-pinned");
+    fresh.style.top = prevTop;
+  }
   existing.replaceWith(fresh);
+  cueListState.mountedCards.set(cueId, fresh);
+  if (ro) ro.observe(fresh);
+
+  if (cueListState.virtualEnabled) {
+    const measured = Math.round(fresh.offsetHeight);
+    if (measured > 20) cueListState.heightCache.set(cueId, measured);
+    rebuildVirtualMetrics(proj.cues, state.activeStyle);
+    updateVirtualSpacers(proj.cues.length);
+  }
   updateClearHighlightsButton();
 }
 
@@ -376,15 +792,134 @@ export function toggleCueHighlightTerm(cue, term) {
   emit("overlay:update", { immediateExact: true });
 }
 
+/** Scroll `#cueList` to bring cue at `idx` into view, even when outside the currently mounted virtual window. */
+export function scrollToCueIndex(
+  idx,
+  { behavior = "smooth", block = "nearest", onlyIfOutOfView = false } = {}
+) {
+  const container = $("cueList");
+  const cues = state.activeProject?.cues;
+  if (!container || !cues?.length || idx < 0 || idx >= cues.length) return;
+
+  if (!cueListState.virtualEnabled) {
+    const card = cueListState.mountedCards.get(cues[idx].id);
+    if (!card) return;
+    if (onlyIfOutOfView) {
+      const cRect = container.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      if (cardRect.top >= cRect.top + 4 && cardRect.bottom <= cRect.bottom - 4) return;
+    }
+    card.scrollIntoView({ behavior, block });
+    return;
+  }
+
+  const viewH = container.clientHeight || 600;
+  const trackTop = getTrackTopOffset(container);
+  const itemTop = trackTop + cueListState.offsets[idx];
+  const itemH = cueListState.heights[idx] || EST_SINGLE_CARD_HEIGHT;
+  const itemBottom = itemTop + itemH;
+  const viewTop = container.scrollTop;
+  const viewBottom = viewTop + viewH;
+
+  if (onlyIfOutOfView && itemTop >= viewTop + 4 && itemBottom <= viewBottom - 4) {
+    return;
+  }
+
+  let targetTop = viewTop;
+  if (block === "center") {
+    targetTop = itemTop - (viewH - itemH) / 2;
+  } else if (block === "start") {
+    targetTop = itemTop - 8;
+  } else if (itemTop < viewTop + 4) {
+    targetTop = itemTop - 8;
+  } else if (itemBottom > viewBottom - 4) {
+    targetTop = itemBottom - viewH + 8;
+  }
+
+  const totalScrollH = Math.max(container.scrollHeight || 0, trackTop + cueListState.totalHeight);
+  const maxScroll = Math.max(0, totalScrollH - viewH);
+  targetTop = Math.max(0, Math.min(maxScroll, targetTop));
+  const effectiveBehavior =
+    Math.abs(targetTop - viewTop) > Math.max(2400, viewH * 4) ? "auto" : behavior;
+
+  if (typeof container.scrollTo === "function") {
+    container.scrollTo({ top: targetTop, behavior: effectiveBehavior });
+  } else {
+    container.scrollTop = targetTop;
+  }
+  if (effectiveBehavior === "auto") {
+    syncVirtualWindow(targetTop);
+  }
+}
+
+export function scrollToCueById(cueId, { index = -1, behavior = "smooth", block = "nearest" } = {}) {
+  const cues = state.activeProject?.cues;
+  if (!cues?.length) return;
+  let idx = cueId ? cueListState.cueIndexById.get(cueId) : undefined;
+  if (idx === undefined && index >= 0 && index < cues.length) {
+    idx = index;
+  }
+  if (idx === undefined && cueId) {
+    idx = cues.findIndex((c) => c.id === cueId);
+  }
+  if (idx !== undefined && idx >= 0) {
+    scrollToCueIndex(idx, { behavior, block, onlyIfOutOfView: false });
+  }
+}
+
+/** O(1) active-cue highlight sync using `lastActiveCueId` + `mountedCards` Map (no full-DOM scan). */
+export function syncActiveCueHighlight({ autoScroll = false } = {}) {
+  const nextId = state.activeCueId || null;
+  const changed = nextId !== cueListState.lastActiveCueId;
+  if (changed) {
+    if (cueListState.lastActiveCueId) {
+      const prevCard = cueListState.mountedCards.get(cueListState.lastActiveCueId);
+      if (prevCard) prevCard.classList.remove("active-cue");
+    }
+    cueListState.lastActiveCueId = nextId;
+    if (nextId) {
+      const nextCard = cueListState.mountedCards.get(nextId);
+      if (nextCard) nextCard.classList.add("active-cue");
+    }
+  } else if (nextId) {
+    const curCard = cueListState.mountedCards.get(nextId);
+    if (curCard && !curCard.classList.contains("active-cue")) {
+      curCard.classList.add("active-cue");
+    }
+  }
+
+  if (autoScroll && changed && nextId) {
+    const container = $("cueList");
+    if (container?.contains(document.activeElement)) return;
+    const idx = cueListState.cueIndexById.get(nextId);
+    if (idx !== undefined) {
+      scrollToCueIndex(idx, { behavior: "smooth", block: "nearest", onlyIfOutOfView: true });
+    }
+  }
+}
+
 export function renderCueList() {
   const container = $("cueList");
   const proj = state.activeProject;
   updateClearHighlightsButton();
+  if (!container) return;
+
   if (!proj) {
+    teardownVirtualDom();
+    cueListState.projectId = null;
+    cueListState.style = null;
+    cueListState.heightCache.clear();
+    cueListState.lastActiveCueId = null;
     container.innerHTML = `<div class="empty-hint">選擇或上傳影片後，字幕會顯示喺呢度。</div>`;
     return;
   }
+
   if (!proj.cues.length) {
+    teardownVirtualDom();
+    cueListState.projectId = proj.id;
+    cueListState.style = state.activeStyle;
+    cueListState.heightCache.clear();
+    cueListState.lastActiveCueId = null;
     const isBusy = ["queued", "extracting", "transcribing", "postprocessing", "proofreading", "converting"].includes(proj.status);
     const langLabel = proj.source_language === "en" ? "英文" : "香港廣東話";
     if (isBusy) {
@@ -404,6 +939,18 @@ export function renderCueList() {
     return;
   }
 
+  const sameProject = cueListState.projectId === proj.id;
+  const sameStyle = cueListState.style === state.activeStyle;
+  const savedScrollTop = sameProject ? container.scrollTop : 0;
+  const savedFocus = sameProject && sameStyle ? captureContainerFocus(container) : null;
+
+  if (!sameProject || !sameStyle) {
+    cueListState.heightCache.clear();
+  }
+  cueListState.projectId = proj.id;
+  cueListState.style = state.activeStyle;
+
+  teardownVirtualDom();
   container.innerHTML = "";
 
   const trackMeta = {
@@ -493,18 +1040,96 @@ export function renderCueList() {
     }
   }
 
-  proj.cues.forEach((cue, idx) => {
-    container.appendChild(buildCueCardElement(cue, idx, proj));
-  });
+  const useVirtual = proj.cues.length > VIRTUAL_CUE_THRESHOLD;
+  if (useVirtual) {
+    bindCueListScrollAndResize();
+    cueListState.virtualEnabled = true;
+    cueListState.lastContainerWidth = Math.round(container.clientWidth) || cueListState.lastContainerWidth;
+
+    const trackEl = document.createElement("div");
+    trackEl.className = "cue-virtual-track";
+    const topSpacerEl = document.createElement("div");
+    topSpacerEl.className = "cue-virtual-spacer";
+    topSpacerEl.setAttribute("aria-hidden", "true");
+    const itemsEl = document.createElement("div");
+    itemsEl.className = "cue-virtual-items";
+    const bottomSpacerEl = document.createElement("div");
+    bottomSpacerEl.className = "cue-virtual-spacer";
+    bottomSpacerEl.setAttribute("aria-hidden", "true");
+
+    trackEl.appendChild(topSpacerEl);
+    trackEl.appendChild(itemsEl);
+    trackEl.appendChild(bottomSpacerEl);
+    container.appendChild(trackEl);
+
+    cueListState.trackEl = trackEl;
+    cueListState.topSpacerEl = topSpacerEl;
+    cueListState.itemsEl = itemsEl;
+    cueListState.bottomSpacerEl = bottomSpacerEl;
+
+    rebuildVirtualMetrics(proj.cues, state.activeStyle);
+    if (cueListState.heightCache.size > proj.cues.length + 64) {
+      for (const cid of cueListState.heightCache.keys()) {
+        if (!cueListState.cueIndexById.has(cid)) cueListState.heightCache.delete(cid);
+      }
+    }
+    // Prime full track height before restoring scrollTop so browser clamps accurately
+    bottomSpacerEl.style.height = `${cueListState.totalHeight}px`;
+    const clampedTop = Math.max(0, Math.min(cueListState.totalHeight, savedScrollTop));
+    container.scrollTop = clampedTop;
+    syncVirtualWindow(clampedTop);
+  } else {
+    const frag = document.createDocumentFragment();
+    proj.cues.forEach((cue, idx) => {
+      cueListState.cueIndexById.set(cue.id, idx);
+      const card = buildCueCardElement(cue, idx, proj);
+      cueListState.mountedCards.set(cue.id, card);
+      frag.appendChild(card);
+    });
+    container.appendChild(frag);
+    if (sameProject && savedScrollTop > 0) {
+      container.scrollTop = savedScrollTop;
+    }
+  }
+
+  cueListState.lastActiveCueId = state.activeCueId || null;
+  if (savedFocus) {
+    restoreContainerFocus(savedFocus);
+  }
 }
 
 export function bindCueListEvents() {
+  bindCueListScrollAndResize();
+
   on("history:applied", () => {
     syncStyleButtons();
     renderCueList();
   });
   on("cues:render", renderCueList);
   on("style:sync-buttons", syncStyleButtons);
+  on("overlay:update", () => {
+    const video = $("videoPlayer");
+    syncActiveCueHighlight({ autoScroll: Boolean(video && !video.paused) });
+  });
+  on("cue:active-changed", ({ autoScroll = false } = {}) => {
+    syncActiveCueHighlight({ autoScroll });
+  });
+  on("player:seek", () => {
+    syncActiveCueHighlight({ autoScroll: false });
+  });
+  on("cue:scroll-to", ({ cueId, index = -1, behavior = "smooth", block = "nearest" } = {}) => {
+    scrollToCueById(cueId, { index, behavior, block });
+  });
+
+  const video = $("videoPlayer");
+  if (video) {
+    video.addEventListener("timeupdate", () => {
+      syncActiveCueHighlight({ autoScroll: !video.paused });
+    });
+    video.addEventListener("seeked", () => {
+      syncActiveCueHighlight({ autoScroll: false });
+    });
+  }
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {

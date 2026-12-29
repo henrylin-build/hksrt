@@ -181,3 +181,135 @@ export function updateStageProgress(status, progress, message) {
     hideBanner();
   }
 }
+
+let activeConfirmClose = null;
+
+/**
+ * Promise-based in-app confirmation modal compatible with both standard browsers
+ * and Tauri WKWebView (where native modal dialogs are ignored).
+ *
+ * Safety guard: when `danger` is true, focus defaults to Cancel and pressing Enter
+ * while Cancel or the backdrop is focused will never accidentally trigger Confirm.
+ */
+export function confirmDialog(optionsOrMessage) {
+  const opts =
+    typeof optionsOrMessage === "string"
+      ? { message: optionsOrMessage }
+      : (optionsOrMessage || {});
+  const {
+    title = "確認操作",
+    message = "",
+    confirmText = "確定",
+    cancelText = "取消",
+    danger = false,
+  } = opts;
+
+  const modal = $("confirmModal");
+  const titleEl = $("confirmModalTitle");
+  const msgEl = $("confirmModalMessage");
+  const okBtn = $("btnConfirmOk");
+  const cancelBtn = $("btnConfirmCancel");
+  const closeBtn = $("btnConfirmClose");
+
+  if (!modal || !titleEl || !msgEl || !okBtn || !cancelBtn || !closeBtn) {
+    return Promise.resolve(false);
+  }
+
+  // Safely resolve and clean up any previous open confirm dialog without leaking listeners
+  if (activeConfirmClose) {
+    activeConfirmClose(false);
+  }
+
+  const prevFocus = document.activeElement;
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  okBtn.textContent = confirmText;
+  cancelBtn.textContent = cancelText;
+  okBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
+
+  modal.classList.remove("hidden");
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      okBtn.removeEventListener("click", onOk);
+      cancelBtn.removeEventListener("click", onCancel);
+      closeBtn.removeEventListener("click", onCancel);
+      modal.removeEventListener("click", onBackdropClick);
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (activeConfirmClose === finish) {
+        activeConfirmClose = null;
+      }
+      modal.classList.add("hidden");
+      if (prevFocus && document.contains(prevFocus)) {
+        try {
+          prevFocus.focus();
+        } catch (_) {}
+      }
+      resolve(Boolean(result));
+    };
+
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onBackdropClick = (e) => {
+      if (e.target === modal) finish(false);
+    };
+
+    const focusables = [closeBtn, cancelBtn, okBtn];
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+        return;
+      }
+      if (e.key === "Tab") {
+        const idx = focusables.indexOf(document.activeElement);
+        e.preventDefault();
+        const dir = e.shiftKey ? -1 : 1;
+        const nextIdx =
+          idx === -1
+            ? (e.shiftKey ? focusables.length - 1 : 0)
+            : (idx + dir + focusables.length) % focusables.length;
+        focusables[nextIdx].focus();
+        return;
+      }
+      if (e.key === "Enter") {
+        const active = document.activeElement;
+        if (active === cancelBtn || active === closeBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(false);
+          return;
+        }
+        if (danger) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (active === okBtn) {
+            finish(true);
+          }
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        finish(true);
+      }
+    };
+
+    activeConfirmClose = finish;
+    okBtn.addEventListener("click", onOk);
+    cancelBtn.addEventListener("click", onCancel);
+    closeBtn.addEventListener("click", onCancel);
+    modal.addEventListener("click", onBackdropClick);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    if (danger) {
+      cancelBtn.focus();
+    } else {
+      okBtn.focus();
+    }
+  });
+}

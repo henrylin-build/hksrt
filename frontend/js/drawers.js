@@ -1,6 +1,6 @@
 /* HKSRT · Editor Drawers (Backups, Reference Script, Direct Translation, Find & Replace, Proofread Diff) */
 
-import { $, api, escapeHtml, formatDurationShort, formatFps, state, toast } from "./state.js";
+import { $, api, confirmDialog, escapeHtml, formatDurationShort, formatFps, state, toast } from "./state.js";
 import { emit, on } from "./bus.js";
 import { createHistorySnapshot, pushUndoSnapshot } from "./history.js";
 import { clearOpenHighlightPickers, renderCueList, syncStyleButtons } from "./cueList.js";
@@ -118,9 +118,14 @@ export async function loadAndRenderBackups() {
         <button type="button" class="btn btn-secondary btn-xs">還原</button>
       `;
       row.querySelector("button").addEventListener("click", async () => {
-        if (!confirm(`確定還原至「${bak.reason}（${formatBackupTime(bak.created_at)}）」？\n目前字幕會先自動備份，唔會遺失。`)) {
-          return;
-        }
+        const ok = await confirmDialog({
+          title: "還原字幕備份",
+          message: `確定還原至「${bak.reason}（${formatBackupTime(bak.created_at)}）」？\n目前字幕會先自動備份，唔會遺失。`,
+          confirmText: "確定還原",
+          cancelText: "取消",
+          danger: false,
+        });
+        if (!ok) return;
         await flushSaveCues();
         const beforeSnap = createHistorySnapshot();
         try {

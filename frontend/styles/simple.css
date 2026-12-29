@@ -906,6 +906,7 @@
 }
 
 .simple-cue-list {
+  position: relative;
   flex: 1 1 auto;
   min-height: 150px;
   max-height: clamp(180px, 34vh, 380px);
@@ -916,6 +917,35 @@
   padding-right: 4px;
   border-radius: var(--radius-md);
   transition: outline-color 0.14s ease, background 0.14s ease;
+}
+
+.simple-cue-virtual-track {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.simple-cue-virtual-spacer {
+  flex-shrink: 0;
+  width: 100%;
+  pointer-events: none;
+}
+
+.simple-cue-virtual-items {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+}
+
+.simple-cue-row-pinned {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 0;
 }
 
 .simple-cue-list.drag-over {

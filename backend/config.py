@@ -16,18 +16,42 @@ BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 FRONTEND_DIR = (BUNDLE_DIR / "frontend") if IS_FROZEN else (BASE_DIR / "frontend")
 APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "HKSRT"
 
-# In packaged macOS .app mode, keep downloaded AI models neatly inside Application Support
-if IS_FROZEN and not os.environ.get("HF_HOME") and not os.environ.get("HF_HUB_CACHE"):
-    _default_hf_home = APP_SUPPORT_DIR / "models"
+DEV_FFMPEG_FALLBACK_DIRS: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin"),
+    Path("/usr/local/bin"),
+    Path("/opt/local/bin"),
+)
+
+
+def resolve_data_dir(*, is_frozen: Optional[bool] = None) -> Path:
+    """Resolve HKSRT data directory, respecting HKSRT_DATA_DIR in both dev and frozen modes."""
+    frozen = IS_FROZEN if is_frozen is None else is_frozen
+    env_dir = (os.environ.get("HKSRT_DATA_DIR") or os.environ.get("CANTOSRT_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return (APP_SUPPORT_DIR / "data") if frozen else (BASE_DIR / "data")
+
+
+def resolve_hf_home(*, is_frozen: Optional[bool] = None) -> Optional[Path]:
+    """Resolve Hugging Face cache root (defaults to Application Support/HKSRT/models when frozen)."""
+    env_hf = (os.environ.get("HF_HOME") or "").strip()
+    if env_hf:
+        return Path(env_hf).expanduser()
+    if (os.environ.get("HF_HUB_CACHE") or "").strip():
+        return None
+    frozen = IS_FROZEN if is_frozen is None else is_frozen
+    if frozen:
+        return APP_SUPPORT_DIR / "models"
+    return None
+
+
+# In packaged macOS .app / Tauri sidecar mode, keep downloaded AI models neatly inside Application Support
+_default_hf_home = resolve_hf_home()
+if IS_FROZEN and _default_hf_home is not None and not os.environ.get("HF_HOME"):
     _default_hf_home.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HOME"] = str(_default_hf_home)
 
-_default_data_dir = (APP_SUPPORT_DIR / "data") if IS_FROZEN else (BASE_DIR / "data")
-DATA_DIR = Path(
-    os.environ.get("HKSRT_DATA_DIR")
-    or os.environ.get("CANTOSRT_DATA_DIR")
-    or str(_default_data_dir)
-)
+DATA_DIR = resolve_data_dir()
 PROJECTS_DIR = DATA_DIR / "projects"
 EXPORTS_DIR = DATA_DIR / "exports"
 TEMP_DIR = DATA_DIR / "tmp"
@@ -39,34 +63,79 @@ for _d in (DATA_DIR, PROJECTS_DIR, EXPORTS_DIR, TEMP_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
-def resolve_ffmpeg_binaries() -> tuple[Optional[str], Optional[str]]:
-    """Locate ffmpeg and ffprobe, strictly preferring bundled static binaries inside HKSRT.app."""
-    candidate_dirs: list[Path] = []
-    if IS_FROZEN:
-        candidate_dirs.append(BUNDLE_DIR / "bin")
-        exe_parent = Path(sys.executable).resolve().parent
-        candidate_dirs.append(exe_parent.parent / "Resources" / "bin")
-        candidate_dirs.append(exe_parent.parent / "Frameworks" / "bin")
-        candidate_dirs.append(exe_parent / "bin")
-    else:
-        candidate_dirs.append(BASE_DIR / "packaging" / "bin")
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
-    ffmpeg_path: Optional[str] = None
-    ffprobe_path: Optional[str] = None
-    for d in candidate_dirs:
-        if not ffmpeg_path:
-            cand = d / "ffmpeg"
-            if cand.is_file() and os.access(cand, os.X_OK):
-                ffmpeg_path = str(cand)
-        if not ffprobe_path:
-            cand = d / "ffprobe"
-            if cand.is_file() and os.access(cand, os.X_OK):
-                ffprobe_path = str(cand)
+
+def _resolve_env_binary(env_var: str) -> Optional[str]:
+    raw = (os.environ.get(env_var) or "").strip()
+    if not raw:
+        return None
+    cand = Path(raw).expanduser()
+    return str(cand) if _is_executable_file(cand) else None
+
+
+def resolve_ffmpeg_binaries() -> tuple[Optional[str], Optional[str]]:
+    """Locate ffmpeg and ffprobe with strict Gate 1 isolation in frozen builds.
+
+    - Frozen (`IS_FROZEN == True`): uses explicit `HKSRT_FFMPEG_BIN` / `HKSRT_FFPROBE_BIN`
+      override if set, otherwise searches ONLY bundled static `bin/` directories and NEVER
+      falls back to `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, or `/opt/local/bin`.
+    - Development (`IS_FROZEN == False`): resolves in order:
+      1. `HKSRT_FFMPEG_BIN` / `HKSRT_FFPROBE_BIN` env vars
+      2. `<repo>/packaging/bin/`
+      3. `shutil.which()` (`PATH`)
+      4. `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`
+    """
+    ffmpeg_path = _resolve_env_binary("HKSRT_FFMPEG_BIN")
+    ffprobe_path = _resolve_env_binary("HKSRT_FFPROBE_BIN")
+
+    if IS_FROZEN:
+        exe_parent = Path(sys.executable).resolve().parent
+        frozen_dirs = (
+            BUNDLE_DIR / "bin",
+            exe_parent / "bin",
+            exe_parent / "_internal" / "bin",
+            exe_parent.parent / "Resources" / "bin",
+            exe_parent.parent / "Frameworks" / "bin",
+        )
+        for d in frozen_dirs:
+            if not ffmpeg_path:
+                cand = d / "ffmpeg"
+                if _is_executable_file(cand):
+                    ffmpeg_path = str(cand)
+            if not ffprobe_path:
+                cand = d / "ffprobe"
+                if _is_executable_file(cand):
+                    ffprobe_path = str(cand)
+        return ffmpeg_path, ffprobe_path
+
+    packaging_bin = BASE_DIR / "packaging" / "bin"
+    if not ffmpeg_path:
+        cand = packaging_bin / "ffmpeg"
+        if _is_executable_file(cand):
+            ffmpeg_path = str(cand)
+    if not ffprobe_path:
+        cand = packaging_bin / "ffprobe"
+        if _is_executable_file(cand):
+            ffprobe_path = str(cand)
 
     if not ffmpeg_path:
         ffmpeg_path = shutil.which("ffmpeg")
     if not ffprobe_path:
         ffprobe_path = shutil.which("ffprobe")
+
+    if not ffmpeg_path or not ffprobe_path:
+        for d in DEV_FFMPEG_FALLBACK_DIRS:
+            if not ffmpeg_path:
+                cand = d / "ffmpeg"
+                if _is_executable_file(cand):
+                    ffmpeg_path = str(cand)
+            if not ffprobe_path:
+                cand = d / "ffprobe"
+                if _is_executable_file(cand):
+                    ffprobe_path = str(cand)
+
     return ffmpeg_path, ffprobe_path
 
 ALLOWED_MEDIA_EXTENSIONS = {

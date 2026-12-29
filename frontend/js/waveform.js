@@ -1,8 +1,8 @@
-/* HKSRT · Zoomable Waveform, Subtitle Cue Track & Dynamic Multi-Lane Extra Text Timeline */
+/* HKSRT · Zoomable Waveform, Binary-Searched Cue Track & Dynamic Multi-Lane Extra Text Timeline */
 
 import { $, api, formatTime, state } from "./state.js";
 import { emit, on } from "./bus.js";
-import { resolveCueLines } from "./cueUtils.js";
+import { invalidateActiveCueIndex, resolveCueLines } from "./cueUtils.js";
 import { createHistorySnapshot, pushUndoSnapshot } from "./history.js";
 
 const BASE_TIMELINE_HEIGHT = 86;
@@ -18,6 +18,12 @@ const MIN_CUE_DUR = 0.15;
 const MIN_OVERLAY_DUR = 0.15;
 const SNAP_THRESHOLD_SEC = 0.06;
 const MAX_TEXT_OVERLAYS = 30;
+const BASE_MAX_ZOOM = 12;
+const LONG_VIDEO_MAX_ZOOM = 60;
+
+const CUE_LABEL_FONT = "11px -apple-system, BlinkMacSystemFont, 'PingFang HK', sans-serif";
+const OVERLAY_LABEL_FONT = "10.5px -apple-system, BlinkMacSystemFont, 'PingFang HK', sans-serif";
+const HUD_FONT = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
 
 const timelineUI = {
   hoverKind: null,      // "cue" | "overlay" | null
@@ -26,6 +32,101 @@ const timelineUI = {
   drag: null,           // { kind, mode, cueIndex, id, pointerId, startX, origStart, origEnd, origWasFull, moved, preSnap }
   frozenLaneMap: null,  // Map<overlayId, laneIdx> frozen during active overlay drag so lanes never jump mid-drag
 };
+
+// Cached prefix-max-end index over sorted cues for O(log N) visible-window slicing & hit-testing
+const cueRangeIndex = {
+  cues: null,
+  len: 0,
+  isSorted: true,
+  maxEnd: new Float64Array(0),
+  dirty: true,
+};
+
+// Reused scratch range object to keep per-frame/per-pointermove slicing allocation-free
+const rangeScratch = { startIdx: 0, endIdx: 0 };
+
+let waveformDrawRafId = null;
+
+function invalidateCueRangeIndex() {
+  cueRangeIndex.dirty = true;
+  invalidateActiveCueIndex();
+}
+
+function ensureCueRangeIndex(cues) {
+  const n = cues ? cues.length : 0;
+  if (!cueRangeIndex.dirty && cueRangeIndex.cues === cues && cueRangeIndex.len === n) {
+    return cueRangeIndex;
+  }
+  cueRangeIndex.cues = cues;
+  cueRangeIndex.len = n;
+  cueRangeIndex.dirty = false;
+  if (n === 0) {
+    cueRangeIndex.isSorted = true;
+    return cueRangeIndex;
+  }
+  if (cueRangeIndex.maxEnd.length < n) {
+    cueRangeIndex.maxEnd = new Float64Array(n);
+  }
+  const maxEnd = cueRangeIndex.maxEnd;
+  let sorted = true;
+  let prevStart = -Infinity;
+  let runningMaxEnd = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const c = cues[i];
+    if (c.start < prevStart) sorted = false;
+    prevStart = c.start;
+    if (c.end > runningMaxEnd) runningMaxEnd = c.end;
+    maxEnd[i] = runningMaxEnd;
+  }
+  cueRangeIndex.isSorted = sorted;
+  return cueRangeIndex;
+}
+
+/**
+ * Binary-search sorted cues to slice only indices `[startIdx, endIdx)` that can intersect `[startSec, endSec]`.
+ * Uses `maxEnd` prefix maxima so even overlapping long cues starting before `startSec` are never missed.
+ */
+function sliceVisibleCues(cues, startSec, endSec) {
+  const n = cues ? cues.length : 0;
+  if (n === 0 || endSec < startSec) {
+    rangeScratch.startIdx = 0;
+    rangeScratch.endIdx = 0;
+    return rangeScratch;
+  }
+  const idxInfo = ensureCueRangeIndex(cues);
+  if (!idxInfo.isSorted) {
+    rangeScratch.startIdx = 0;
+    rangeScratch.endIdx = n;
+    return rangeScratch;
+  }
+  const maxEnd = idxInfo.maxEnd;
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (maxEnd[mid] < startSec) lo = mid + 1;
+    else hi = mid;
+  }
+  const startIdx = lo;
+
+  lo = startIdx;
+  hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid].start <= endSec) lo = mid + 1;
+    else hi = mid;
+  }
+  rangeScratch.startIdx = startIdx;
+  rangeScratch.endIdx = lo;
+  return rangeScratch;
+}
+
+function getMaxTimelineZoom(duration) {
+  if (duration > 360) {
+    return Math.min(LONG_VIDEO_MAX_ZOOM, Math.max(BASE_MAX_ZOOM, Math.ceil(duration / 30)));
+  }
+  return BASE_MAX_ZOOM;
+}
 
 export function isTimelineDragging() {
   return Boolean(timelineUI.drag);
@@ -39,12 +140,13 @@ export function getTimelineDuration() {
 }
 
 export function getTimelineWindow(duration) {
-  const zoom = Math.max(1, Math.min(12, state.timelineZoom || 1));
+  const maxZoom = getMaxTimelineZoom(duration);
+  const zoom = Math.max(1, Math.min(maxZoom, state.timelineZoom || 1));
   const viewSpan = duration / zoom;
   const maxStart = Math.max(0, duration - viewSpan);
   const viewStart = Math.max(0, Math.min(maxStart, state.timelineScroll || 0));
   state.timelineScroll = viewStart;
-  return { viewStart, viewEnd: viewStart + viewSpan, viewSpan, maxStart, zoom };
+  return { viewStart, viewEnd: viewStart + viewSpan, viewSpan, maxStart, zoom, maxZoom };
 }
 
 function timeToX(sec, w, win) {
@@ -175,13 +277,14 @@ export function resetTimelineView() {
   timelineUI.hoverMode = null;
   timelineUI.drag = null;
   timelineUI.frozenLaneMap = null;
+  invalidateCueRangeIndex();
   syncTimelineControls();
 }
 
 export function setTimelineZoom(nextZoom, anchorRatio = null) {
   const dur = getTimelineDuration();
   const oldWin = getTimelineWindow(dur);
-  const clampedZoom = Math.max(1, Math.min(12, Number(nextZoom) || 1));
+  const clampedZoom = Math.max(1, Math.min(oldWin.maxZoom, Number(nextZoom) || 1));
   let anchorTime;
   if (anchorRatio !== null) {
     anchorTime = oldWin.viewStart + anchorRatio * oldWin.viewSpan;
@@ -217,14 +320,25 @@ function hitTestWaveform(x, y, w) {
   const win = getTimelineWindow(dur);
   const cues = state.activeProject?.cues || [];
 
-  // 1. Main subtitle cue track
+  // 1. Main subtitle cue track — O(log N) binary-search slice around cursor X
   if (y >= TIMELINE_CUE_TOP - 3 && y <= TIMELINE_CUE_BOTTOM + 3 && cues.length) {
+    const safeW = Math.max(1, w);
+    const invSpanW = safeW / win.viewSpan;
+    const cursorTime = win.viewStart + (x / safeW) * win.viewSpan;
+    const hitMarginSec = ((EDGE_HIT_PX + 6) / safeW) * win.viewSpan;
+    const minBlockSec = (5 / safeW) * win.viewSpan;
+    const searchStart = Math.max(win.viewStart, cursorTime - hitMarginSec - minBlockSec);
+    const searchEnd = Math.min(win.viewEnd, cursorTime + hitMarginSec);
+    const { startIdx, endIdx } = sliceVisibleCues(cues, searchStart, searchEnd);
+
     let bestEdge = null;
-    for (let i = 0; i < cues.length; i++) {
+    let bodyHit = null;
+
+    for (let i = startIdx; i < endIdx; i++) {
       const c = cues[i];
       if (c.end < win.viewStart || c.start > win.viewEnd) continue;
-      const x1 = timeToX(c.start, w, win);
-      const x2 = Math.max(x1 + 4, timeToX(c.end, w, win));
+      const x1 = (c.start - win.viewStart) * invSpanW;
+      const x2 = Math.max(x1 + 4, (c.end - win.viewStart) * invSpanW);
       const dLeft = Math.abs(x - x1);
       const dRight = Math.abs(x - x2);
       const edgeTol = Math.min(EDGE_HIT_PX, Math.max(4, (x2 - x1) * 0.35));
@@ -235,18 +349,12 @@ function hitTestWaveform(x, y, w) {
       if (dRight <= edgeTol && (!bestEdge || dRight < bestEdge.dist)) {
         bestEdge = { kind: "cue", mode: "trim-end", cueIndex: i, id: c.id, dist: dRight };
       }
-    }
-    if (bestEdge) return bestEdge;
-
-    for (let i = 0; i < cues.length; i++) {
-      const c = cues[i];
-      if (c.end < win.viewStart || c.start > win.viewEnd) continue;
-      const x1 = timeToX(c.start, w, win);
-      const x2 = Math.max(x1 + 4, timeToX(c.end, w, win));
-      if (x >= x1 && x <= x2) {
-        return { kind: "cue", mode: "move", cueIndex: i, id: c.id };
+      if (!bodyHit && x >= x1 && x <= x2) {
+        bodyHit = { kind: "cue", mode: "move", cueIndex: i, id: c.id };
       }
     }
+    if (bestEdge) return bestEdge;
+    if (bodyHit) return bodyHit;
   }
 
   // 2. Dynamic multi-lane extra text tracks
@@ -308,11 +416,12 @@ export async function loadWaveform(projectId) {
     if (state.activeProjectId !== projectId) return;
     state.waveform = [];
   }
+  invalidateCueRangeIndex();
   syncTimelineControls();
   drawWaveform();
 }
 
-export function drawWaveform() {
+function drawWaveformNow() {
   const canvas = $("waveformCanvas");
   if (!canvas || !state.activeProject) return;
 
@@ -334,14 +443,21 @@ export function drawWaveform() {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 500;
   const h = targetH;
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+  const pxW = Math.round(w * dpr);
+  const pxH = Math.round(h * dpr);
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW;
+    canvas.height = pxH;
   }
   const ctx = canvas.getContext("2d");
+  if (!ctx) return;
   ctx.save();
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
+
+  const invSpanW = w / win.viewSpan;
+  const viewStart = win.viewStart;
+  const viewEnd = win.viewEnd;
 
   // Cue-track background band
   ctx.fillStyle = "rgba(255, 255, 255, 0.025)";
@@ -357,17 +473,19 @@ export function drawWaveform() {
   const peaks = state.waveform;
   const waveMidY = TIMELINE_WAVE_BOTTOM / 2;
   if (peaks.length) {
-    const startIdx = Math.max(0, Math.floor((win.viewStart / duration) * peaks.length));
-    const endIdx = Math.min(peaks.length - 1, Math.ceil((win.viewEnd / duration) * peaks.length));
+    const peaksLen = peaks.length;
+    const startIdx = Math.max(0, Math.floor((viewStart / duration) * peaksLen));
+    const endIdx = Math.min(peaksLen - 1, Math.ceil((viewEnd / duration) * peaksLen));
     const totalVisible = Math.max(1, endIdx - startIdx + 1);
-    const barW = w / totalVisible;
+    const barDrawW = Math.max(1.2, w / totalVisible - 0.8);
+    const maxBarH = TIMELINE_WAVE_BOTTOM - 8;
+    ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
     for (let i = startIdx; i <= endIdx; i++) {
       const p = peaks[i] || 0;
-      const tBin = (i / peaks.length) * duration;
-      const bx = timeToX(tBin, w, win);
-      const barH = Math.max(2, p * (TIMELINE_WAVE_BOTTOM - 8));
-      ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
-      ctx.fillRect(bx, waveMidY - barH / 2, Math.max(1.2, barW - 0.8), barH);
+      const tBin = (i / peaksLen) * duration;
+      const bx = (tBin - viewStart) * invSpanW;
+      const barH = Math.max(2, p * maxBarH);
+      ctx.fillRect(bx, waveMidY - barH / 2, barDrawW, barH);
     }
   } else {
     ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
@@ -377,75 +495,93 @@ export function drawWaveform() {
     ctx.stroke();
   }
 
-  // Main subtitle cue blocks (amber)
+  // Main subtitle cue blocks (amber) — O(log N) binary-search slice of visible [viewStart, viewEnd]
   const cueH = TIMELINE_CUE_BOTTOM - TIMELINE_CUE_TOP;
   const dragCueId = timelineUI.drag?.kind === "cue" ? timelineUI.drag.id : null;
+  const hoverCueId = timelineUI.hoverKind === "cue" ? timelineUI.hoverId : null;
+  const activeCueId = state.activeCueId;
 
-  cues.forEach((c, idx) => {
-    if (c.end < win.viewStart || c.start > win.viewEnd) return;
-    const rawX1 = timeToX(c.start, w, win);
-    const rawX2 = timeToX(c.end, w, win);
-    const x1 = Math.max(0, rawX1);
-    const x2 = Math.min(w, Math.max(rawX1 + 4, rawX2));
-    const bw = Math.max(3, x2 - x1);
+  if (cues.length) {
+    const { startIdx, endIdx } = sliceVisibleCues(cues, viewStart, viewEnd);
+    ctx.font = CUE_LABEL_FONT;
+    ctx.textBaseline = "middle";
 
-    const isDragging = dragCueId === c.id;
-    const isHovered = timelineUI.hoverKind === "cue" && timelineUI.hoverId === c.id;
-    const isActive = state.activeCueId === c.id;
+    for (let idx = startIdx; idx < endIdx; idx++) {
+      const c = cues[idx];
+      if (c.end < viewStart || c.start > viewEnd) continue;
+      const rawX1 = (c.start - viewStart) * invSpanW;
+      const rawX2 = (c.end - viewStart) * invSpanW;
+      const x1 = Math.max(0, rawX1);
+      const x2 = Math.min(w, Math.max(rawX1 + 4, rawX2));
+      const bw = Math.max(3, x2 - x1);
 
-    drawRoundedRect(ctx, x1 + 0.5, TIMELINE_CUE_TOP + 0.5, Math.max(2, bw - 1), cueH - 1, 4);
-    if (isDragging) {
-      ctx.fillStyle = "rgba(245, 158, 11, 0.48)";
-      ctx.strokeStyle = "#fbbf24";
-      ctx.lineWidth = 1.5;
-    } else if (isActive) {
-      ctx.fillStyle = "rgba(245, 158, 11, 0.34)";
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 1.25;
-    } else if (isHovered) {
-      ctx.fillStyle = "rgba(245, 158, 11, 0.26)";
-      ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
-      ctx.lineWidth = 1;
-    } else {
-      ctx.fillStyle = "rgba(245, 158, 11, 0.16)";
-      ctx.strokeStyle = "rgba(245, 158, 11, 0.38)";
-      ctx.lineWidth = 1;
-    }
-    ctx.fill();
-    ctx.stroke();
+      const isDragging = dragCueId === c.id;
+      const isHovered = hoverCueId === c.id;
+      const isActive = activeCueId === c.id;
 
-    if ((isHovered || isActive || isDragging) && bw >= 10) {
-      const handleH = Math.max(10, cueH - 10);
-      const handleY = TIMELINE_CUE_TOP + (cueH - handleH) / 2;
-      const leftHot = (isHovered && timelineUI.hoverMode === "trim-start") || (isDragging && timelineUI.drag.mode === "trim-start");
-      const rightHot = (isHovered && timelineUI.hoverMode === "trim-end") || (isDragging && timelineUI.drag.mode === "trim-end");
-
-      if (rawX1 >= -2 && rawX1 <= w + 2) {
-        ctx.fillStyle = leftHot ? "#ffffff" : "#fbbf24";
-        drawRoundedRect(ctx, x1 + 2, handleY, 3, handleH, 1.5);
-        ctx.fill();
+      // Fast-path plain fillRect for ultra-dense zoomed-out non-highlighted blocks (< 6px wide)
+      if (!isDragging && !isHovered && !isActive && bw < 6) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.24)";
+        ctx.fillRect(x1 + 0.5, TIMELINE_CUE_TOP + 0.5, Math.max(1.5, bw - 1), cueH - 1);
+        continue;
       }
-      if (rawX2 >= -2 && rawX2 <= w + 2) {
-        ctx.fillStyle = rightHot ? "#ffffff" : "#fbbf24";
-        drawRoundedRect(ctx, Math.max(x1 + 2, x2 - 5), handleY, 3, handleH, 1.5);
-        ctx.fill();
+
+      drawRoundedRect(ctx, x1 + 0.5, TIMELINE_CUE_TOP + 0.5, Math.max(2, bw - 1), cueH - 1, 4);
+      if (isDragging) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.48)";
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 1.5;
+      } else if (isActive) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.34)";
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.25;
+      } else if (isHovered) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.26)";
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+        ctx.lineWidth = 1;
+      } else {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.16)";
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.38)";
+        ctx.lineWidth = 1;
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      if ((isHovered || isActive || isDragging) && bw >= 10) {
+        const handleH = Math.max(10, cueH - 10);
+        const handleY = TIMELINE_CUE_TOP + (cueH - handleH) / 2;
+        const leftHot =
+          (isHovered && timelineUI.hoverMode === "trim-start") ||
+          (isDragging && timelineUI.drag.mode === "trim-start");
+        const rightHot =
+          (isHovered && timelineUI.hoverMode === "trim-end") ||
+          (isDragging && timelineUI.drag.mode === "trim-end");
+
+        if (rawX1 >= -2 && rawX1 <= w + 2) {
+          ctx.fillStyle = leftHot ? "#ffffff" : "#fbbf24";
+          drawRoundedRect(ctx, x1 + 2, handleY, 3, handleH, 1.5);
+          ctx.fill();
+        }
+        if (rawX2 >= -2 && rawX2 <= w + 2) {
+          ctx.fillStyle = rightHot ? "#ffffff" : "#fbbf24";
+          drawRoundedRect(ctx, Math.max(x1 + 2, x2 - 5), handleY, 3, handleH, 1.5);
+          ctx.fill();
+        }
+      }
+
+      if (bw >= 24) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x1 + 6, TIMELINE_CUE_TOP, Math.max(0, bw - 12), cueH);
+        ctx.clip();
+        ctx.fillStyle = isDragging || isActive ? "#fffbeb" : "rgba(248, 250, 252, 0.88)";
+        const snippet = bw >= 52 ? getCueSnippet(c) : "";
+        const label = snippet ? `#${idx + 1} ${snippet}` : `#${idx + 1}`;
+        ctx.fillText(label, x1 + 7, TIMELINE_CUE_TOP + cueH / 2 + 0.5);
+        ctx.restore();
       }
     }
-
-    if (bw >= 24) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(x1 + 6, TIMELINE_CUE_TOP, Math.max(0, bw - 12), cueH);
-      ctx.clip();
-      ctx.fillStyle = isDragging || isActive ? "#fffbeb" : "rgba(248, 250, 252, 0.88)";
-      ctx.font = "11px -apple-system, BlinkMacSystemFont, 'PingFang HK', sans-serif";
-      ctx.textBaseline = "middle";
-      const snippet = getCueSnippet(c);
-      const label = bw >= 52 && snippet ? `#${idx + 1} ${snippet}` : `#${idx + 1}`;
-      ctx.fillText(label, x1 + 7, TIMELINE_CUE_TOP + cueH / 2 + 0.5);
-      ctx.restore();
-    }
-  });
+  }
 
   // Dynamic multi-lane extra text tracks (sky/cyan)
   if (ovLayout.laneCount > 0) {
@@ -463,11 +599,15 @@ export function drawWaveform() {
     }
 
     const dragOvId = timelineUI.drag?.kind === "overlay" ? timelineUI.drag.id : null;
-    ovLayout.items.forEach((item) => {
-      if (item.end < win.viewStart || item.start > win.viewEnd) return;
+    ctx.font = OVERLAY_LABEL_FONT;
+    ctx.textBaseline = "middle";
+
+    for (let j = 0; j < ovLayout.items.length; j++) {
+      const item = ovLayout.items[j];
+      if (item.end < viewStart || item.start > viewEnd) continue;
       const { top } = getLaneBounds(item.lane);
-      const rawX1 = timeToX(item.start, w, win);
-      const rawX2 = timeToX(item.end, w, win);
+      const rawX1 = (item.start - viewStart) * invSpanW;
+      const rawX2 = (item.end - viewStart) * invSpanW;
       const x1 = Math.max(0, rawX1);
       const x2 = Math.min(w, Math.max(rawX1 + 6, rawX2));
       const bw = Math.max(4, x2 - x1);
@@ -509,8 +649,12 @@ export function drawWaveform() {
       if ((isSelected || isHovered || isDragging) && bw >= 12) {
         const handleH = Math.max(8, OVERLAY_LANE_H - 8);
         const handleY = top + (OVERLAY_LANE_H - handleH) / 2;
-        const leftHot = (isHovered && timelineUI.hoverMode === "trim-start") || (isDragging && timelineUI.drag.mode === "trim-start");
-        const rightHot = (isHovered && timelineUI.hoverMode === "trim-end") || (isDragging && timelineUI.drag.mode === "trim-end");
+        const leftHot =
+          (isHovered && timelineUI.hoverMode === "trim-start") ||
+          (isDragging && timelineUI.drag.mode === "trim-start");
+        const rightHot =
+          (isHovered && timelineUI.hoverMode === "trim-end") ||
+          (isDragging && timelineUI.drag.mode === "trim-end");
 
         if (rawX1 >= -2 && rawX1 <= w + 2) {
           ctx.fillStyle = leftHot ? "#ffffff" : "#7dd3fc";
@@ -534,21 +678,19 @@ export function drawWaveform() {
           : isDragging || isSelected
             ? "#f0f9ff"
             : "rgba(224, 242, 254, 0.9)";
-        ctx.font = "10.5px -apple-system, BlinkMacSystemFont, 'PingFang HK', sans-serif";
-        ctx.textBaseline = "middle";
         const rawTxt = (item.ov.text || "").trim().replace(/\n/g, " ") || `文字 ${item.idx + 1}`;
         const prefix = isHidden ? "🚫 " : item.isFull ? "全程 · " : `T${item.idx + 1} `;
         const label = bw >= 56 ? `${prefix}${rawTxt}` : `T${item.idx + 1}`;
         ctx.fillText(label, x1 + 8, top + OVERLAY_LANE_H / 2 + 0.5);
         ctx.restore();
       }
-    });
+    }
   }
 
   // Playhead line + cap spanning waveform, cue track, and all extra text tracks
   const cur = video.currentTime || 0;
-  if (cur >= win.viewStart && cur <= win.viewEnd) {
-    const px = Math.max(0, Math.min(w, timeToX(cur, w, win)));
+  if (cur >= viewStart && cur <= viewEnd) {
+    const px = Math.max(0, Math.min(w, (cur - viewStart) * invSpanW));
     ctx.fillStyle = "#f59e0b";
     ctx.fillRect(px - 1, 0, 2, h);
     ctx.beginPath();
@@ -594,11 +736,11 @@ export function drawWaveform() {
     }
 
     if (hud) {
-      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = HUD_FONT;
       const tw = ctx.measureText(hud).width;
       const boxW = tw + 14;
       const boxH = 20;
-      const cx = timeToX(anchorSec, w, win);
+      const cx = (anchorSec - viewStart) * invSpanW;
       const bx = Math.max(4, Math.min(w - boxW - 4, cx - boxW / 2));
       const by = 4;
       drawRoundedRect(ctx, bx, by, boxW, boxH, 5);
@@ -616,12 +758,56 @@ export function drawWaveform() {
   ctx.restore();
 }
 
+/** rAF-coalesced waveform & timeline redraw to stay 60fps smooth under high-frequency scroll/drag/timeupdate. */
+export function drawWaveform({ immediate = false } = {}) {
+  if (immediate || typeof requestAnimationFrame !== "function") {
+    if (waveformDrawRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(waveformDrawRafId);
+      waveformDrawRafId = null;
+    }
+    drawWaveformNow();
+    return;
+  }
+  if (waveformDrawRafId !== null) return;
+  waveformDrawRafId = requestAnimationFrame(() => {
+    waveformDrawRafId = null;
+    drawWaveformNow();
+  });
+}
+
+function snapOverlayTime(val, dur, playhead, cues) {
+  if (Math.abs(val) <= SNAP_THRESHOLD_SEC) return 0;
+  if (Math.abs(val - dur) <= SNAP_THRESHOLD_SEC) return dur;
+  if (Math.abs(val - playhead) <= SNAP_THRESHOLD_SEC) return playhead;
+  if (cues?.length) {
+    const { startIdx, endIdx } = sliceVisibleCues(
+      cues,
+      val - SNAP_THRESHOLD_SEC,
+      val + SNAP_THRESHOLD_SEC
+    );
+    for (let i = startIdx; i < endIdx; i++) {
+      const c = cues[i];
+      if (Math.abs(val - c.start) <= SNAP_THRESHOLD_SEC) return c.start;
+      if (Math.abs(val - c.end) <= SNAP_THRESHOLD_SEC) return c.end;
+    }
+  }
+  return val;
+}
+
 export function initWaveformInteraction() {
   const canvas = $("waveformCanvas");
   if (!canvas) return;
 
-  on("waveform:draw", drawWaveform);
-  on("history:applied", drawWaveform);
+  on("waveform:draw", () => {
+    invalidateCueRangeIndex();
+    drawWaveform();
+  });
+  on("history:applied", () => {
+    invalidateCueRangeIndex();
+    drawWaveform();
+  });
+  on("cues:render", invalidateCueRangeIndex);
+  on("cues:save", invalidateCueRangeIndex);
 
   const getLocalPos = (e) => {
     const rect = canvas.getBoundingClientRect();
@@ -642,10 +828,9 @@ export function initWaveformInteraction() {
     }
   };
 
-  const snapVal = (val, targets) => {
-    for (const t of targets) {
-      if (t !== null && t !== undefined && Math.abs(val - t) <= SNAP_THRESHOLD_SEC) return t;
-    }
+  const snapVal = (val, t1, t2) => {
+    if (t1 !== null && t1 !== undefined && Math.abs(val - t1) <= SNAP_THRESHOLD_SEC) return t1;
+    if (t2 !== null && t2 !== undefined && Math.abs(val - t2) <= SNAP_THRESHOLD_SEC) return t2;
     return val;
   };
 
@@ -768,21 +953,21 @@ export function initWaveformInteraction() {
       if (drag.mode === "trim-start") {
         let nextStart = drag.origStart + dt;
         const safeMin = Math.min(minBound, Math.max(0, cue.end - MIN_CUE_DUR));
-        nextStart = snapVal(nextStart, [safeMin, playhead]);
+        nextStart = snapVal(nextStart, safeMin, playhead);
         nextStart = Math.max(safeMin, Math.min(cue.end - MIN_CUE_DUR, nextStart));
         cue.start = Number(nextStart.toFixed(2));
         previewSeek = cue.start;
       } else if (drag.mode === "trim-end") {
         let nextEnd = drag.origEnd + dt;
         const safeMax = Math.max(maxBound, cue.start + MIN_CUE_DUR);
-        nextEnd = snapVal(nextEnd, [safeMax, playhead]);
+        nextEnd = snapVal(nextEnd, safeMax, playhead);
         nextEnd = Math.max(cue.start + MIN_CUE_DUR, Math.min(safeMax, nextEnd));
         cue.end = Number(nextEnd.toFixed(2));
         previewSeek = cue.end;
       } else if (drag.mode === "move") {
         const span = drag.origEnd - drag.origStart;
         let nextStart = drag.origStart + dt;
-        nextStart = snapVal(nextStart, [prevCue ? prevCue.end : 0]);
+        nextStart = snapVal(nextStart, prevCue ? prevCue.end : 0, null);
         if (nextCue && Math.abs(nextStart + span - nextCue.start) <= SNAP_THRESHOLD_SEC) {
           nextStart = nextCue.start - span;
         }
@@ -791,23 +976,18 @@ export function initWaveformInteraction() {
         cue.end = Number((nextStart + span).toFixed(2));
         previewSeek = cue.start;
       }
+      invalidateCueRangeIndex();
       syncCueCardTimeInputs(cue);
     } else if (drag.kind === "overlay") {
       const overlays = state.activeProject.text_overlays || [];
       const ov = overlays.find((o) => o.id === drag.id);
       if (!ov) return;
-
-      // Build helpful snap targets: 0, duration, playhead, plus cue boundaries
       const cues = state.activeProject.cues || [];
-      const snapTargets = [0, dur, playhead];
-      for (const c of cues) {
-        snapTargets.push(c.start, c.end);
-      }
 
       if (drag.mode === "trim-start") {
         const effEnd = drag.origWasFull ? Number(dur.toFixed(2)) : drag.origEnd;
         let nextStart = drag.origStart + dt;
-        nextStart = snapVal(nextStart, snapTargets);
+        nextStart = snapOverlayTime(nextStart, dur, playhead, cues);
         nextStart = Math.max(0, Math.min(effEnd - MIN_OVERLAY_DUR, nextStart));
         ov.start = Number(nextStart.toFixed(2));
         if (ov.end === null || ov.end === undefined) {
@@ -816,7 +996,7 @@ export function initWaveformInteraction() {
         previewSeek = ov.start;
       } else if (drag.mode === "trim-end") {
         let nextEnd = drag.origEnd + dt;
-        nextEnd = snapVal(nextEnd, snapTargets);
+        nextEnd = snapOverlayTime(nextEnd, dur, playhead, cues);
         nextEnd = Math.max(ov.start + MIN_OVERLAY_DUR, Math.min(dur, nextEnd));
         ov.end = Number(nextEnd.toFixed(2));
         previewSeek = Math.max(ov.start, ov.end - 0.02);
@@ -828,8 +1008,8 @@ export function initWaveformInteraction() {
           return;
         }
         let nextStart = drag.origStart + dt;
-        nextStart = snapVal(nextStart, snapTargets);
-        const snappedEnd = snapVal(nextStart + span, snapTargets);
+        nextStart = snapOverlayTime(nextStart, dur, playhead, cues);
+        const snappedEnd = snapOverlayTime(nextStart + span, dur, playhead, cues);
         if (Math.abs(snappedEnd - (nextStart + span)) <= SNAP_THRESHOLD_SEC && snappedEnd !== nextStart + span) {
           nextStart = snappedEnd - span;
         }
@@ -872,8 +1052,7 @@ export function initWaveformInteraction() {
         emit("overlay:update", { immediateExact: true });
       } else if (cue) {
         emit("player:seek", { time: cue.start });
-        const card = document.querySelector(`.cue-card[data-cue-id="${CSS.escape(cue.id)}"]`);
-        if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        emit("cue:scroll-to", { cueId: cue.id, index: drag.cueIndex, behavior: "smooth" });
       }
     } else if (drag.kind === "overlay") {
       const ov = (state.activeProject?.text_overlays || []).find((o) => o.id === drag.id);
@@ -931,12 +1110,16 @@ export function initWaveformInteraction() {
   }, { passive: false });
 
   $("btnTimelineZoomIn")?.addEventListener("click", () => {
+    const dur = getTimelineDuration();
+    const maxZoom = getMaxTimelineZoom(dur);
     const z = state.timelineZoom || 1;
-    setTimelineZoom(z < 2 ? 2 : z < 4 ? 4 : z < 8 ? 8 : 12);
+    const next = z < 2 ? 2 : z < 4 ? 4 : z < 8 ? 8 : z < 12 ? 12 : Math.min(maxZoom, Math.round(z * 2));
+    setTimelineZoom(Math.min(maxZoom, next));
   });
   $("btnTimelineZoomOut")?.addEventListener("click", () => {
     const z = state.timelineZoom || 1;
-    setTimelineZoom(z > 8 ? 8 : z > 4 ? 4 : z > 2 ? 2 : 1);
+    const next = z > 12 ? Math.max(12, Math.floor(z / 2)) : z > 8 ? 8 : z > 4 ? 4 : z > 2 ? 2 : 1;
+    setTimelineZoom(next);
   });
   $("btnTimelineZoomReset")?.addEventListener("click", () => {
     setTimelineZoom(1);

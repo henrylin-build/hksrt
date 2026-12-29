@@ -51,6 +51,37 @@ const BUSY_STATUSES = new Set([
   "converting",
 ]);
 
+const SIMPLE_VIRTUAL_THRESHOLD = 80;
+const SIMPLE_VIRTUAL_OVERSCAN = 8;
+const SIMPLE_ROW_GAP_PX = 7;
+const SIMPLE_EST_SINGLE_ROW_HEIGHT = 48;
+const SIMPLE_EST_DUAL_ROW_HEIGHT = 84;
+
+const simpleVirtual = {
+  enabled: false,
+  projectId: null,
+  style: null,
+  fieldSpecs: [],
+  trackEl: null,
+  topSpacerEl: null,
+  itemsEl: null,
+  bottomSpacerEl: null,
+  heightCache: new Map(), // cueId -> measured row height (px)
+  heights: new Float64Array(0),
+  offsets: new Float64Array(0),
+  totalHeight: 0,
+  renderedStart: -1,
+  renderedEnd: -1,
+  mountedRows: new Map(),  // cueId -> HTMLElement
+  cueIndexById: new Map(), // cueId -> index in proj.cues
+  lastActiveId: null,
+  scrollRafId: null,
+  rowResizeObserver: null,
+  containerResizeObserver: null,
+  lastContainerWidth: 0,
+  scrollBound: false,
+};
+
 let currentMode = "simple";
 let simpleUseSeparateAudio = false;
 let loadedMediaProjectId = null;
@@ -623,6 +654,426 @@ function syncSimpleFontSlider() {
   });
 }
 
+function estimateSimpleRowHeight(fieldCount) {
+  return fieldCount > 1 ? SIMPLE_EST_DUAL_ROW_HEIGHT : SIMPLE_EST_SINGLE_ROW_HEIGHT;
+}
+
+function rebuildSimpleVirtualMetrics(cues, fieldSpecs) {
+  const n = cues.length;
+  simpleVirtual.cueIndexById.clear();
+  if (simpleVirtual.heights.length < n) {
+    simpleVirtual.heights = new Float64Array(n);
+  }
+  if (simpleVirtual.offsets.length < n + 1) {
+    simpleVirtual.offsets = new Float64Array(n + 1);
+  }
+  const estH = estimateSimpleRowHeight(fieldSpecs.length);
+  const heights = simpleVirtual.heights;
+  const offsets = simpleVirtual.offsets;
+  offsets[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const cue = cues[i];
+    simpleVirtual.cueIndexById.set(cue.id, i);
+    const h = simpleVirtual.heightCache.get(cue.id) ?? estH;
+    heights[i] = h;
+    offsets[i + 1] = offsets[i] + h + SIMPLE_ROW_GAP_PX;
+  }
+  simpleVirtual.totalHeight = n > 0 ? offsets[n] - SIMPLE_ROW_GAP_PX : 0;
+}
+
+function findSimpleIndexAtOffset(offsets, n, targetY) {
+  if (n <= 0 || targetY <= 0) return 0;
+  if (targetY >= offsets[n]) return n - 1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= targetY) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function getSimpleTrackTopOffset(list) {
+  if (!list || !simpleVirtual.trackEl) return 0;
+  return simpleVirtual.trackEl.offsetTop || 0;
+}
+
+function getFocusedSimpleCueId(list) {
+  const active = document.activeElement;
+  if (!active || !list?.contains(active)) return null;
+  const row = active.closest(".simple-cue-row");
+  return row?.dataset?.cueId || null;
+}
+
+function captureSimpleFocus(list) {
+  const active = document.activeElement;
+  if (!active || !list?.contains(active)) return null;
+  const row = active.closest(".simple-cue-row");
+  if (!row?.dataset?.cueId || active.tagName !== "INPUT") return null;
+  return {
+    cueId: row.dataset.cueId,
+    field: active.dataset?.field || "",
+    selStart: active.selectionStart,
+    selEnd: active.selectionEnd,
+  };
+}
+
+function restoreSimpleFocus(saved) {
+  if (!saved) return;
+  const row = simpleVirtual.mountedRows.get(saved.cueId);
+  if (!row?.isConnected) return;
+  const target = saved.field
+    ? row.querySelector(`input[data-field="${CSS.escape(saved.field)}"]`)
+    : row.querySelector("input");
+  if (!target) return;
+  try {
+    target.focus({ preventScroll: true });
+    if (typeof saved.selStart === "number" && typeof saved.selEnd === "number") {
+      target.setSelectionRange(saved.selStart, saved.selEnd);
+    }
+  } catch (_) {}
+}
+
+function updateSimpleVirtualSpacers(n) {
+  if (!simpleVirtual.enabled || !simpleVirtual.topSpacerEl || !simpleVirtual.bottomSpacerEl) return;
+  const start = simpleVirtual.renderedStart;
+  const end = simpleVirtual.renderedEnd;
+  if (n <= 0 || start < 0 || end < start) {
+    simpleVirtual.topSpacerEl.style.height = "0px";
+    simpleVirtual.bottomSpacerEl.style.height = "0px";
+    return;
+  }
+  const topH = Math.max(0, simpleVirtual.offsets[start]);
+  const bottomH = Math.max(0, simpleVirtual.offsets[n] - simpleVirtual.offsets[end + 1]);
+  simpleVirtual.topSpacerEl.style.height = `${topH}px`;
+  simpleVirtual.bottomSpacerEl.style.height = `${bottomH}px`;
+
+  if (simpleVirtual.itemsEl) {
+    for (const child of simpleVirtual.itemsEl.children) {
+      if (child.classList.contains("simple-cue-row-pinned")) {
+        const idx = simpleVirtual.cueIndexById.get(child.dataset.cueId);
+        if (idx !== undefined) {
+          child.style.top = `${simpleVirtual.offsets[idx]}px`;
+        }
+      }
+    }
+  }
+}
+
+function ensureSimpleRowResizeObserver() {
+  if (simpleVirtual.rowResizeObserver || typeof ResizeObserver === "undefined") {
+    return simpleVirtual.rowResizeObserver;
+  }
+  simpleVirtual.rowResizeObserver = new ResizeObserver((entries) => {
+    if (!simpleVirtual.enabled) return;
+    const cues = state.activeProject?.cues;
+    const list = $("simpleCueList");
+    if (!cues?.length || !list) return;
+
+    const trackTop = getSimpleTrackTopOffset(list);
+    const relScrollTop = Math.max(0, list.scrollTop - trackTop);
+    let anyChanged = false;
+    let aboveDelta = 0;
+
+    for (const entry of entries) {
+      const row = entry.target;
+      if (!row.isConnected) continue;
+      const cueId = row.dataset?.cueId;
+      if (!cueId) continue;
+      const idx = simpleVirtual.cueIndexById.get(cueId);
+      if (idx === undefined || idx >= cues.length) continue;
+
+      const measured = Math.round(
+        entry.borderBoxSize?.[0]?.blockSize || row.offsetHeight || entry.contentRect.height
+      );
+      if (!measured || measured < 20) continue;
+
+      const prevH = simpleVirtual.heights[idx];
+      if (Math.abs(measured - prevH) > 0.5) {
+        simpleVirtual.heightCache.set(cueId, measured);
+        if (
+          !row.classList.contains("simple-cue-row-pinned") &&
+          simpleVirtual.offsets[idx + 1] <= relScrollTop
+        ) {
+          aboveDelta += measured - prevH;
+        }
+        anyChanged = true;
+      }
+    }
+
+    if (anyChanged) {
+      rebuildSimpleVirtualMetrics(cues, simpleVirtual.fieldSpecs);
+      updateSimpleVirtualSpacers(cues.length);
+      if (aboveDelta !== 0 && list.scrollTop > 0) {
+        list.scrollTop = Math.max(0, list.scrollTop + aboveDelta);
+      }
+    }
+  });
+  return simpleVirtual.rowResizeObserver;
+}
+
+function teardownSimpleVirtualDom() {
+  if (simpleVirtual.scrollRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(simpleVirtual.scrollRafId);
+    simpleVirtual.scrollRafId = null;
+  }
+  if (simpleVirtual.rowResizeObserver) {
+    simpleVirtual.rowResizeObserver.disconnect();
+  }
+  simpleVirtual.enabled = false;
+  simpleVirtual.trackEl = null;
+  simpleVirtual.topSpacerEl = null;
+  simpleVirtual.itemsEl = null;
+  simpleVirtual.bottomSpacerEl = null;
+  simpleVirtual.renderedStart = -1;
+  simpleVirtual.renderedEnd = -1;
+  simpleVirtual.mountedRows.clear();
+  simpleVirtual.cueIndexById.clear();
+}
+
+function buildSimpleCueRowElement(cue, idx, fieldSpecs) {
+  const row = document.createElement("div");
+  row.className = `simple-cue-row${cue.id === simpleVirtual.lastActiveId ? " active" : ""}`;
+  row.dataset.cueId = cue.id;
+  row.dataset.cueIndex = String(idx);
+
+  const timeBtn = document.createElement("button");
+  timeBtn.type = "button";
+  timeBtn.className = "simple-cue-time mono";
+  timeBtn.title = "點擊跳轉至此句預覽";
+  timeBtn.textContent = formatTime(cue.start);
+  timeBtn.addEventListener("click", () => {
+    seekSimpleVideo(cue.start, true);
+  });
+  row.appendChild(timeBtn);
+
+  const inputsWrap = document.createElement("div");
+  inputsWrap.className = "simple-cue-inputs";
+  fieldSpecs.forEach(({ key, placeholder }) => {
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.dataset.field = key;
+    inp.placeholder = placeholder;
+    inp.value = cue[key] || "";
+    inp.addEventListener("focus", () => {
+      resetEditBursts();
+      if ($("simpleVideo")?.paused) seekSimpleVideo(cue.start, false);
+    });
+    inp.addEventListener("blur", () => {
+      state.typingBurstActive = false;
+    });
+    inp.addEventListener("input", () => {
+      recordTypingBurst("編輯字幕內容");
+      cue[key] = inp.value;
+      scheduleSaveCues();
+      updateSimpleSubtitleOverlay();
+    });
+    inputsWrap.appendChild(inp);
+  });
+
+  row.appendChild(inputsWrap);
+  return row;
+}
+
+function syncSimpleVirtualWindow(scrollTopOverride = null) {
+  if (!simpleVirtual.enabled) return;
+  const list = $("simpleCueList");
+  const cues = state.activeProject?.cues;
+  const itemsEl = simpleVirtual.itemsEl;
+  if (!list || !cues?.length || !itemsEl) return;
+
+  const n = cues.length;
+  const trackTop = getSimpleTrackTopOffset(list);
+  const effectiveScrollTop = scrollTopOverride !== null ? scrollTopOverride : list.scrollTop;
+  const relTop = Math.max(0, effectiveScrollTop - trackTop);
+  const viewportH = list.clientHeight || 360;
+
+  const visStart = findSimpleIndexAtOffset(simpleVirtual.offsets, n, relTop);
+  const visEnd = findSimpleIndexAtOffset(simpleVirtual.offsets, n, relTop + viewportH);
+  const startIdx = Math.max(0, visStart - SIMPLE_VIRTUAL_OVERSCAN);
+  const endIdx = Math.min(n - 1, visEnd + SIMPLE_VIRTUAL_OVERSCAN);
+
+  const focusedCueId = getFocusedSimpleCueId(list);
+  const ro = ensureSimpleRowResizeObserver();
+
+  // Pass 1: remove out-of-window rows while pinning any focused row in-place without relocating it
+  for (const child of Array.from(itemsEl.children)) {
+    const cid = child.dataset.cueId;
+    const cIdx = simpleVirtual.cueIndexById.get(cid);
+    const inWindow = cIdx !== undefined && cIdx >= startIdx && cIdx <= endIdx;
+    if (inWindow) {
+      child.dataset.cueIndex = String(cIdx);
+      if (child.classList.contains("simple-cue-row-pinned")) {
+        child.classList.remove("simple-cue-row-pinned");
+        child.style.top = "";
+      }
+    } else if (cid && cid === focusedCueId && cIdx !== undefined) {
+      child.dataset.cueIndex = String(cIdx);
+      child.classList.add("simple-cue-row-pinned");
+      child.style.top = `${simpleVirtual.offsets[cIdx]}px`;
+    } else {
+      if (ro) ro.unobserve(child);
+      if (cid) simpleVirtual.mountedRows.delete(cid);
+      child.remove();
+    }
+  }
+
+  // Pass 2: insert newly visible rows in ascending cueIndex order without moving existing rows
+  let cursor = itemsEl.firstElementChild;
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    const cue = cues[idx];
+    const existing = simpleVirtual.mountedRows.get(cue.id);
+    if (existing && existing.parentElement === itemsEl) {
+      while (cursor && cursor !== existing) {
+        cursor = cursor.nextElementSibling;
+      }
+      if (cursor === existing) {
+        cursor = cursor.nextElementSibling;
+      }
+      continue;
+    }
+
+    while (cursor && Number(cursor.dataset.cueIndex) < idx) {
+      cursor = cursor.nextElementSibling;
+    }
+
+    const row = buildSimpleCueRowElement(cue, idx, simpleVirtual.fieldSpecs);
+    simpleVirtual.mountedRows.set(cue.id, row);
+    if (cursor) {
+      itemsEl.insertBefore(row, cursor);
+    } else {
+      itemsEl.appendChild(row);
+    }
+    if (ro) ro.observe(row);
+  }
+
+  simpleVirtual.renderedStart = startIdx;
+  simpleVirtual.renderedEnd = endIdx;
+  updateSimpleVirtualSpacers(n);
+}
+
+function bindSimpleCueListScrollAndResize() {
+  const list = $("simpleCueList");
+  if (!list || simpleVirtual.scrollBound) return;
+  simpleVirtual.scrollBound = true;
+
+  list.addEventListener(
+    "scroll",
+    () => {
+      if (!simpleVirtual.enabled) return;
+      if (simpleVirtual.scrollRafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        simpleVirtual.scrollRafId = requestAnimationFrame(() => {
+          simpleVirtual.scrollRafId = null;
+          syncSimpleVirtualWindow();
+        });
+      } else {
+        syncSimpleVirtualWindow();
+      }
+    },
+    { passive: true }
+  );
+
+  if (typeof ResizeObserver !== "undefined") {
+    simpleVirtual.containerResizeObserver = new ResizeObserver(() => {
+      if (!simpleVirtual.enabled) return;
+      const cues = state.activeProject?.cues;
+      if (!cues?.length) return;
+      const w = Math.round(list.clientWidth);
+      if (w > 0 && simpleVirtual.lastContainerWidth > 0 && Math.abs(w - simpleVirtual.lastContainerWidth) > 8) {
+        simpleVirtual.heightCache.clear();
+        rebuildSimpleVirtualMetrics(cues, simpleVirtual.fieldSpecs);
+      }
+      if (w > 0) simpleVirtual.lastContainerWidth = w;
+      syncSimpleVirtualWindow();
+    });
+    simpleVirtual.containerResizeObserver.observe(list);
+  }
+}
+
+function scrollSimpleCueIndexIntoView(idx, { behavior = "smooth", onlyIfOutOfView = true } = {}) {
+  const list = $("simpleCueList");
+  const cues = state.activeProject?.cues;
+  if (!list || !cues?.length || idx < 0 || idx >= cues.length) return;
+
+  if (!simpleVirtual.enabled) {
+    const row = simpleVirtual.mountedRows.get(cues[idx].id);
+    if (!row) return;
+    if (onlyIfOutOfView) {
+      const lRect = list.getBoundingClientRect();
+      const rRect = row.getBoundingClientRect();
+      if (rRect.top >= lRect.top + 4 && rRect.bottom <= lRect.bottom - 4) return;
+    }
+    row.scrollIntoView({ behavior, block: "nearest" });
+    return;
+  }
+
+  const viewH = list.clientHeight || 360;
+  const trackTop = getSimpleTrackTopOffset(list);
+  const itemTop = trackTop + simpleVirtual.offsets[idx];
+  const itemH = simpleVirtual.heights[idx] || estimateSimpleRowHeight(simpleVirtual.fieldSpecs.length);
+  const itemBottom = itemTop + itemH;
+  const viewTop = list.scrollTop;
+  const viewBottom = viewTop + viewH;
+
+  if (onlyIfOutOfView && itemTop >= viewTop + 4 && itemBottom <= viewBottom - 4) {
+    return;
+  }
+
+  let targetTop = viewTop;
+  if (itemTop < viewTop + 4) {
+    targetTop = itemTop - 8;
+  } else if (itemBottom > viewBottom - 4) {
+    targetTop = itemBottom - viewH + 8;
+  }
+  const totalScrollH = Math.max(list.scrollHeight || 0, trackTop + simpleVirtual.totalHeight);
+  const maxScroll = Math.max(0, totalScrollH - viewH);
+  targetTop = Math.max(0, Math.min(maxScroll, targetTop));
+  const effectiveBehavior =
+    Math.abs(targetTop - viewTop) > Math.max(2000, viewH * 4) ? "auto" : behavior;
+
+  if (typeof list.scrollTo === "function") {
+    list.scrollTo({ top: targetTop, behavior: effectiveBehavior });
+  } else {
+    list.scrollTop = targetTop;
+  }
+  if (effectiveBehavior === "auto") {
+    syncSimpleVirtualWindow(targetTop);
+  }
+}
+
+/** O(1) active-row highlight toggle using `lastActiveId` + `mountedRows` Map (no full-DOM scan on timeupdate). */
+function setActiveSimpleCue(cueId, { autoScroll = false } = {}) {
+  const nextId = cueId || null;
+  const changed = nextId !== simpleVirtual.lastActiveId;
+  if (changed) {
+    if (simpleVirtual.lastActiveId) {
+      const prevRow = simpleVirtual.mountedRows.get(simpleVirtual.lastActiveId);
+      if (prevRow) prevRow.classList.remove("active");
+    }
+    simpleVirtual.lastActiveId = nextId;
+    if (nextId) {
+      const nextRow = simpleVirtual.mountedRows.get(nextId);
+      if (nextRow) nextRow.classList.add("active");
+    }
+  } else if (nextId) {
+    const curRow = simpleVirtual.mountedRows.get(nextId);
+    if (curRow && !curRow.classList.contains("active")) {
+      curRow.classList.add("active");
+    }
+  }
+
+  if (autoScroll && changed && nextId) {
+    const list = $("simpleCueList");
+    if (list?.contains(document.activeElement)) return;
+    const idx = simpleVirtual.cueIndexById.get(nextId);
+    if (idx !== undefined) {
+      scrollSimpleCueIndexIntoView(idx, { behavior: "smooth", onlyIfOutOfView: true });
+    }
+  }
+}
+
 export function updateSimpleSubtitleOverlay() {
   const box = $("simpleSubtitleOverlay");
   const pEl = $("simpleOvPrimary");
@@ -644,6 +1095,7 @@ export function updateSimpleSubtitleOverlay() {
   if (!proj || !cues.length) {
     lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
+    setActiveSimpleCue(null, { autoScroll: false });
     return;
   }
 
@@ -656,9 +1108,7 @@ export function updateSimpleSubtitleOverlay() {
   if (!cue) {
     lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
-    document.querySelectorAll("#simpleCueList .simple-cue-row.active").forEach((row) => {
-      row.classList.remove("active");
-    });
+    setActiveSimpleCue(null, { autoScroll: false });
     return;
   }
 
@@ -666,6 +1116,7 @@ export function updateSimpleSubtitleOverlay() {
   if (!primary && !secondary) {
     lastAnimatedSimpleCueId = null;
     box.classList.add("hidden");
+    setActiveSimpleCue(cue.id, { autoScroll: isPlaying });
     return;
   }
 
@@ -754,10 +1205,8 @@ export function updateSimpleSubtitleOverlay() {
     lastAnimatedSimpleCueId = null;
   }
 
-  // Highlight active row in simple cue list
-  document.querySelectorAll("#simpleCueList .simple-cue-row").forEach((row) => {
-    row.classList.toggle("active", row.dataset.cueId === cue.id);
-  });
+  // O(1) active-row highlight toggle + smooth follow during playback
+  setActiveSimpleCue(cue.id, { autoScroll: isPlaying });
 }
 
 export function renderSimpleCueList() {
@@ -765,11 +1214,21 @@ export function renderSimpleCueList() {
   if (!list) return;
   const proj = state.activeProject;
   if (!proj) {
+    teardownSimpleVirtualDom();
+    simpleVirtual.projectId = null;
+    simpleVirtual.style = null;
+    simpleVirtual.heightCache.clear();
+    simpleVirtual.lastActiveId = null;
     list.innerHTML = `<div class="empty-hint">放入影片後，字幕會顯示喺呢度。</div>`;
     return;
   }
   const isBusy = BUSY_STATUSES.has(proj.status);
   if (!proj.cues?.length) {
+    teardownSimpleVirtualDom();
+    simpleVirtual.projectId = proj.id;
+    simpleVirtual.style = state.activeStyle;
+    simpleVirtual.heightCache.clear();
+    simpleVirtual.lastActiveId = null;
     list.innerHTML = `<div class="empty-hint">${
       isBusy
         ? "正喺你部 Mac 上面離線辨識同校對字幕，請稍候..."
@@ -778,6 +1237,18 @@ export function renderSimpleCueList() {
     return;
   }
 
+  const sameProject = simpleVirtual.projectId === proj.id;
+  const sameStyle = simpleVirtual.style === state.activeStyle;
+  const savedScrollTop = sameProject ? list.scrollTop : 0;
+  const savedFocus = sameProject && sameStyle ? captureSimpleFocus(list) : null;
+
+  if (!sameProject || !sameStyle) {
+    simpleVirtual.heightCache.clear();
+  }
+  simpleVirtual.projectId = proj.id;
+  simpleVirtual.style = state.activeStyle;
+
+  teardownSimpleVirtualDom();
   list.innerHTML = "";
   const style = state.activeStyle;
   const fieldSpecs = (() => {
@@ -810,6 +1281,7 @@ export function renderSimpleCueList() {
     }
     return [{ key: "spoken_text", placeholder: "香港廣東話字幕..." }];
   })();
+  simpleVirtual.fieldSpecs = fieldSpecs;
 
   const missingSpecs = fieldSpecs.filter(
     ({ key }) => !proj.cues.some((c) => (c[key] || "").trim().length > 0)
@@ -841,47 +1313,60 @@ export function renderSimpleCueList() {
     list.appendChild(hint);
   }
 
-  proj.cues.forEach((cue) => {
-    const row = document.createElement("div");
-    row.className = "simple-cue-row";
-    row.dataset.cueId = cue.id;
+  const useVirtual = proj.cues.length > SIMPLE_VIRTUAL_THRESHOLD;
+  if (useVirtual) {
+    bindSimpleCueListScrollAndResize();
+    simpleVirtual.enabled = true;
+    simpleVirtual.lastContainerWidth = Math.round(list.clientWidth) || simpleVirtual.lastContainerWidth;
 
-    const timeBtn = document.createElement("button");
-    timeBtn.type = "button";
-    timeBtn.className = "simple-cue-time mono";
-    timeBtn.title = "點擊跳轉至此句預覽";
-    timeBtn.textContent = formatTime(cue.start);
-    timeBtn.addEventListener("click", () => {
-      seekSimpleVideo(cue.start, true);
+    const trackEl = document.createElement("div");
+    trackEl.className = "simple-cue-virtual-track";
+    const topSpacerEl = document.createElement("div");
+    topSpacerEl.className = "simple-cue-virtual-spacer";
+    topSpacerEl.setAttribute("aria-hidden", "true");
+    const itemsEl = document.createElement("div");
+    itemsEl.className = "simple-cue-virtual-items";
+    const bottomSpacerEl = document.createElement("div");
+    bottomSpacerEl.className = "simple-cue-virtual-spacer";
+    bottomSpacerEl.setAttribute("aria-hidden", "true");
+
+    trackEl.appendChild(topSpacerEl);
+    trackEl.appendChild(itemsEl);
+    trackEl.appendChild(bottomSpacerEl);
+    list.appendChild(trackEl);
+
+    simpleVirtual.trackEl = trackEl;
+    simpleVirtual.topSpacerEl = topSpacerEl;
+    simpleVirtual.itemsEl = itemsEl;
+    simpleVirtual.bottomSpacerEl = bottomSpacerEl;
+
+    rebuildSimpleVirtualMetrics(proj.cues, fieldSpecs);
+    if (simpleVirtual.heightCache.size > proj.cues.length + 64) {
+      for (const cid of simpleVirtual.heightCache.keys()) {
+        if (!simpleVirtual.cueIndexById.has(cid)) simpleVirtual.heightCache.delete(cid);
+      }
+    }
+    bottomSpacerEl.style.height = `${simpleVirtual.totalHeight}px`;
+    const clampedTop = Math.max(0, Math.min(simpleVirtual.totalHeight, savedScrollTop));
+    list.scrollTop = clampedTop;
+    syncSimpleVirtualWindow(clampedTop);
+  } else {
+    const frag = document.createDocumentFragment();
+    proj.cues.forEach((cue, idx) => {
+      simpleVirtual.cueIndexById.set(cue.id, idx);
+      const row = buildSimpleCueRowElement(cue, idx, fieldSpecs);
+      simpleVirtual.mountedRows.set(cue.id, row);
+      frag.appendChild(row);
     });
-    row.appendChild(timeBtn);
+    list.appendChild(frag);
+    if (sameProject && savedScrollTop > 0) {
+      list.scrollTop = savedScrollTop;
+    }
+  }
 
-    const inputsWrap = document.createElement("div");
-    inputsWrap.className = "simple-cue-inputs";
-    fieldSpecs.forEach(({ key, placeholder }) => {
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.placeholder = placeholder;
-      inp.value = cue[key] || "";
-      inp.addEventListener("focus", () => {
-        resetEditBursts();
-        if ($("simpleVideo")?.paused) seekSimpleVideo(cue.start, false);
-      });
-      inp.addEventListener("blur", () => {
-        state.typingBurstActive = false;
-      });
-      inp.addEventListener("input", () => {
-        recordTypingBurst("編輯字幕內容");
-        cue[key] = inp.value;
-        scheduleSaveCues();
-        updateSimpleSubtitleOverlay();
-      });
-      inputsWrap.appendChild(inp);
-    });
-
-    row.appendChild(inputsWrap);
-    list.appendChild(row);
-  });
+  if (savedFocus) {
+    restoreSimpleFocus(savedFocus);
+  }
 }
 
 function seekSimpleVideo(sec, autoplay = false) {

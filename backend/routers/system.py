@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
+from .. import config as app_config
 from ..config import (
-    IS_FROZEN,
     RESOLUTION_PRESETS,
     STYLE_META,
     discover_hk_fonts,
     get_allowed_model_ids,
-    resolve_ffmpeg_binaries,
 )
 from ..converter import TRANSLATION_LANGUAGE_SPECS
 from ..model_downloader import download_manager, normalize_hf_endpoint
@@ -54,10 +54,10 @@ def health():
         {"code": code, "label": spec["label"], "short": spec["short"]}
         for code, spec in TRANSLATION_LANGUAGE_SPECS.items()
     ]
-    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg_binaries()
+    ffmpeg_bin, ffprobe_bin = app_config.resolve_ffmpeg_binaries()
     return {
         "status": "ok",
-        "frozen": IS_FROZEN,
+        "frozen": app_config.IS_FROZEN,
         "ffmpeg": bool(ffmpeg_bin and ffprobe_bin),
         "ffmpeg_path": ffmpeg_bin,
         "ffprobe_path": ffprobe_bin,
@@ -195,6 +195,20 @@ def get_glossary():
 @router.put("/api/glossary", response_model=GlossaryData)
 def put_glossary(data: GlossaryData):
     return save_glossary(data)
+
+
+@router.get("/api/glossary/export")
+def export_glossary():
+    glossary = load_glossary()
+    payload = json.dumps(glossary.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    return Response(
+        content=payload.encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="hksrt_glossary.json"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/api/events")

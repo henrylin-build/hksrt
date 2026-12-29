@@ -1,7 +1,7 @@
 /* HKSRT · WYSIWYG Subtitle Stage Layout, Exact PNG Preview Cache, CSS Karaoke & Dragging */
 
 import { $, state } from "./state.js";
-import { on } from "./bus.js";
+import { emit, on } from "./bus.js";
 import {
   buildTextOutlineShadow,
   computeActiveWordIndex,
@@ -251,8 +251,13 @@ export function updateSubtitleOverlay({ immediateExact = false } = {}) {
   const handle = $("subtitleDragHandle");
   const box = $("subtitleOverlayBox");
   const exactImg = $("exactOverlayImg");
+  const video = $("videoPlayer");
 
-  if (!state.activeProject || !$("toggleOverlay").checked) {
+  if (!state.activeProject) {
+    if (state.activeCueId !== null) {
+      state.activeCueId = null;
+      emit("cue:active-changed", { cueId: null, autoScroll: false });
+    }
     cancelPendingExactPreview();
     handle.classList.add("hidden");
     handle.classList.remove("exact-active");
@@ -261,27 +266,24 @@ export function updateSubtitleOverlay({ immediateExact = false } = {}) {
     return;
   }
 
-  const cur = $("videoPlayer").currentTime || 0;
+  const cur = video?.currentTime || 0;
   const cue = getActiveCueAt(cur);
-  const activeOverlays = getActiveTextOverlaysAt(cur);
-
   const newActiveId = cue ? cue.id : null;
   if (newActiveId !== state.activeCueId) {
-    if (state.activeCueId) {
-      const oldEl = document.querySelector(`.cue-card[data-cue-id="${CSS.escape(state.activeCueId)}"]`);
-      if (oldEl) oldEl.classList.remove("active-cue");
-    }
     state.activeCueId = newActiveId;
-    if (newActiveId) {
-      const newEl = document.querySelector(`.cue-card[data-cue-id="${CSS.escape(newActiveId)}"]`);
-      if (newEl) {
-        newEl.classList.add("active-cue");
-        if (!$("videoPlayer").paused) {
-          newEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-      }
-    }
+    emit("cue:active-changed", { cueId: newActiveId, autoScroll: Boolean(video && !video.paused) });
   }
+
+  if (!$("toggleOverlay")?.checked) {
+    cancelPendingExactPreview();
+    handle.classList.add("hidden");
+    handle.classList.remove("exact-active");
+    exactImg.classList.add("hidden");
+    renderExtraTextHandles([], 320, 180, { isExactActive: false });
+    return;
+  }
+
+  const activeOverlays = getActiveTextOverlaysAt(cur);
 
   let primary = "";
   let secondary = "";

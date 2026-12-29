@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HKSRT · 正在啟動本機字幕引擎</title>
+  <style>
+    :root {
+      --bg-canvas: #0b0d12;
+      --bg-panel: #121620;
+      --bg-card: #191f2e;
+      --bg-input: #0e1119;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #f59e0b;
+      --accent-hover: #fbbf24;
+      --accent-soft: rgba(245, 158, 11, 0.14);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.14);
+      --jade: #10b981;
+      --font-sans: "PingFang HK", "SF Pro Text", "Hiragino Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background:
+        radial-gradient(circle at 50% 18%, rgba(245, 158, 11, 0.09), transparent 46%),
+        var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .splash-shell {
+      min-height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 36px 32px 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      transition: max-width 0.25s ease;
+    }
+
+    .card.error-mode {
+      max-width: 780px;
+      border-color: rgba(239, 68, 68, 0.32);
+    }
+
+    .brand-row {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+    }
+
+    .card.error-mode .brand-row {
+      flex-direction: row;
+      text-align: left;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .brand-mark {
+      width: 64px;
+      height: 64px;
+      border-radius: 16px;
+      background: #0f131c;
+      border: 2px solid var(--accent);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      box-shadow: 0 10px 28px rgba(245, 158, 11, 0.2);
+      flex-shrink: 0;
+    }
+
+    .card.error-mode .brand-mark {
+      width: 46px;
+      height: 46px;
+      border-radius: 12px;
+    }
+
+    .brand-letters {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      color: #ffffff;
+      line-height: 1;
+    }
+
+    .card.error-mode .brand-letters {
+      font-size: 17px;
+    }
+
+    .brand-bars {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      width: 34px;
+    }
+
+    .card.error-mode .brand-bars {
+      width: 24px;
+    }
+
+    .brand-bar-main {
+      width: 100%;
+      height: 3px;
+      border-radius: 99px;
+      background: var(--accent);
+    }
+
+    .brand-bar-sub {
+      width: 64%;
+      height: 2px;
+      border-radius: 99px;
+      background: rgba(253, 224, 71, 0.85);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--text-secondary);
+      font-size: 13px;
+    }
+
+    .loading-section {
+      margin-top: 26px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .spinner-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text-primary);
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(245, 158, 11, 0.22);
+      border-top-color: var(--accent);
+      animation: spin 0.85s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      overflow: hidden;
+    }
+
+    .progress-bar {
+      width: 42%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #f59e0b, #fbbf24);
+      animation: slide 1.5s ease-in-out infinite;
+    }
+
+    @keyframes slide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(260%); }
+    }
+
+    .meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+    }
+
+    .pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+
+    .error-section {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card.error-mode .loading-section {
+      display: none;
+    }
+
+    .card.error-mode .error-section {
+      display: flex;
+    }
+
+    .error-banner {
+      background: var(--danger-soft);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      border-radius: 10px;
+      padding: 12px 14px;
+      color: #fecaca;
+    }
+
+    .error-banner-title {
+      font-weight: 700;
+      font-size: 14px;
+      color: #fca5a5;
+      margin-bottom: 4px;
+    }
+
+    .error-detail {
+      font-size: 13px;
+      word-break: break-word;
+      user-select: text;
+    }
+
+    .log-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+
+    .log-path {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      user-select: text;
+      word-break: break-all;
+    }
+
+    .log-box {
+      margin: 0;
+      padding: 12px 14px;
+      max-height: 290px;
+      overflow: auto;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #0b0d12;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .btn-secondary:hover:not(:disabled) {
+      background: #232b40;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--text-secondary);
+      border-color: var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .btn-danger {
+      background: transparent;
+      color: #f87171;
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger-soft);
+    }
+  </style>
+</head>
+<body>
+  <main class="splash-shell">
+    <section id="splashCard" class="card" aria-live="polite">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="brand-letters">HK</span>
+          <span class="brand-bars">
+            <span class="brand-bar-main"></span>
+            <span class="brand-bar-sub"></span>
+          </span>
+        </div>
+        <div>
+          <h1>HKSRT 香港字幕工作站</h1>
+          <p class="subtitle">Apple Silicon MLX 本機粵語・書面語・英文字幕引擎</p>
+        </div>
+      </div>
+
+      <div class="loading-section">
+        <div class="spinner-wrap">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="statusText">正在啟動本機後端引擎…</span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-label="啟動進度">
+          <div class="progress-bar"></div>
+        </div>
+        <div class="meta-row">
+          <span id="modePill" class="pill">
+            <span class="pill-dot"></span>
+            <span id="modeLabel">初始化環境中</span>
+          </span>
+          <span id="portPill" class="pill" style="display: none;">127.0.0.1</span>
+        </div>
+      </div>
+
+      <div class="error-section" role="alert">
+        <div class="error-banner">
+          <div class="error-banner-title">本機後端引擎未能啟動</div>
+          <div id="errorMessage" class="error-detail">發生未知錯誤</div>
+        </div>
+
+        <div class="log-meta">
+          <span>後端日誌（最後 30 行）</span>
+          <span id="logPath" class="log-path">~/Library/Application Support/HKSRT/logs/backend.log</span>
+        </div>
+
+        <pre id="logTail" class="log-box">（暫無日誌輸出）</pre>
+
+        <div class="actions">
+          <button id="btnCopyDiag" type="button" class="btn btn-ghost">複製診斷日誌</button>
+          <button id="btnRevealLog" type="button" class="btn btn-secondary">在 Finder 顯示日誌</button>
+          <button id="btnRetry" type="button" class="btn btn-primary">重試啟動</button>
+          <button id="btnQuit" type="button" class="btn btn-danger">結束 HKSRT</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const card = document.getElementById("splashCard");
+      const statusText = document.getElementById("statusText");
+      const modeLabel = document.getElementById("modeLabel");
+      const portPill = document.getElementById("portPill");
+      const errorMessage = document.getElementById("errorMessage");
+      const logPathEl = document.getElementById("logPath");
+      const logTailEl = document.getElementById("logTail");
+      const btnCopyDiag = document.getElementById("btnCopyDiag");
+      const btnRevealLog = document.getElementById("btnRevealLog");
+      const btnRetry = document.getElementById("btnRetry");
+      const btnQuit = document.getElementById("btnQuit");
+
+      let lastErrorPayload = null;
+
+      function formatMode(mode) {
+        if (mode === "packaged") return "獨立內置 MLX 引擎";
+        if (mode === "dev") return "本機開發模式 (.venv)";
+        return "正在偵測執行模式";
+      }
+
+      function renderStarting(payload) {
+        card.classList.remove("error-mode");
+        btnRetry.disabled = false;
+        statusText.textContent = (payload && payload.message) || "正在啟動本機後端引擎…";
+        modeLabel.textContent = formatMode(payload && payload.mode);
+        if (payload && payload.port) {
+          portPill.textContent = "127.0.0.1:" + payload.port;
+          portPill.style.display = "inline-flex";
+        } else {
+          portPill.style.display = "none";
+        }
+      }
+
+      function renderError(payload) {
+        lastErrorPayload = payload || {};
+        card.classList.add("error-mode");
+        btnRetry.disabled = false;
+        errorMessage.textContent =
+          (payload && payload.error) || "後端未能於預期時間內回應 /api/health。";
+        logPathEl.textContent =
+          (payload && payload.log_path) || "~/Library/Application Support/HKSRT/logs/backend.log";
+        const tail = payload && payload.log_tail ? payload.log_tail.trim() : "";
+        logTailEl.textContent = tail || "（backend.log 目前為空，請點擊「在 Finder 顯示日誌」檢查。）";
+        logTailEl.scrollTop = logTailEl.scrollHeight;
+      }
+
+      function applyState(payload) {
+        if (!payload) return;
+        if (payload.state === "failed") {
+          renderError(payload);
+        } else if (payload.state === "ready") {
+          renderStarting({
+            mode: payload.mode,
+            port: payload.port,
+            message: "引擎就緒，正在進入工作站…"
+          });
+        } else {
+          renderStarting(payload);
+        }
+      }
+
+      function getTauri() {
+        return window.__TAURI__ || null;
+      }
+
+      async function invokeCmd(name, args) {
+        const tauri = getTauri();
+        if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
+          return null;
+        }
+        return tauri.core.invoke(name, args || {});
+      }
+
+      btnRevealLog.addEventListener("click", async () => {
+        try {
+          await invokeCmd("reveal_backend_log");
+        } catch (err) {
+          console.error("reveal_backend_log failed:", err);
+        }
+      });
+
+      btnRetry.addEventListener("click", async () => {
+        btnRetry.disabled = true;
+        renderStarting({ message: "正在重新啟動本機後端引擎…" });
+        try {
+          await invokeCmd("retry_backend_start");
+        } catch (err) {
+          renderError({
+            error: String(err),
+            log_path: lastErrorPayload && lastErrorPayload.log_path,
+            log_tail: lastErrorPayload && lastErrorPayload.log_tail
+          });
+        }
+      });
+
+      btnCopyDiag.addEventListener("click", async () => {
+        const report = [
+          "HKSRT Startup Diagnostic",
+          "Error: " + (errorMessage.textContent || ""),
+          "Log Path: " + (logPathEl.textContent || ""),
+          "--- Last 30 Lines of backend.log ---",
+          logTailEl.textContent || ""
+        ].join("\n");
+        try {
+          await navigator.clipboard.writeText(report);
+          const original = btnCopyDiag.textContent;
+          btnCopyDiag.textContent = "已複製 ✓";
+          setTimeout(() => {
+            btnCopyDiag.textContent = original;
+          }, 1800);
+        } catch (err) {
+          console.error("clipboard copy failed:", err);
+        }
+      });
+
+      btnQuit.addEventListener("click", async () => {
+        try {
+          await invokeCmd("quit_app");
+        } catch (err) {
+          window.close();
+        }
+      });
+
+      async function bootstrap() {
+        const tauri = getTauri();
+        if (tauri && tauri.event && typeof tauri.event.listen === "function") {
+          await tauri.event.listen("backend-status", (event) => {
+            applyState(event.payload);
+          });
+          await tauri.event.listen("backend-error", (event) => {
+            renderError(event.payload);
+          });
+        }
+        try {
+          const initial = await invokeCmd("get_startup_status");
+          applyState(initial);
+        } catch (err) {
+          console.error("get_startup_status failed:", err);
+        }
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", bootstrap);
+      } else {
+        bootstrap();
+      }
+    })();
+  </script>
+</body>
+</html>

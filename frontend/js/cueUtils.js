@@ -1,18 +1,96 @@
 /* HKSRT · Canonical 8-Mode Cue Text Resolver & Shared Style Metadata Helpers */
 
 import { STYLE_NAMES, escapeHtml, state } from "./state.js";
+import { on } from "./bus.js";
+
+const ACTIVE_CUE_BINARY_THRESHOLD = 32;
+
+const activeCueIndex = {
+  cues: null,
+  len: 0,
+  isSorted: true,
+  maxEnd: new Float64Array(0),
+  dirty: true,
+};
+
+export function invalidateActiveCueIndex() {
+  activeCueIndex.dirty = true;
+}
+
+on("cues:save", invalidateActiveCueIndex);
+on("cues:render", invalidateActiveCueIndex);
+on("waveform:draw", invalidateActiveCueIndex);
+on("history:applied", invalidateActiveCueIndex);
+
+function ensureActiveCueIndex(cues) {
+  const n = cues.length;
+  if (!activeCueIndex.dirty && activeCueIndex.cues === cues && activeCueIndex.len === n) {
+    return activeCueIndex;
+  }
+  activeCueIndex.cues = cues;
+  activeCueIndex.len = n;
+  activeCueIndex.dirty = false;
+  if (activeCueIndex.maxEnd.length < n) {
+    activeCueIndex.maxEnd = new Float64Array(n);
+  }
+  const maxEnd = activeCueIndex.maxEnd;
+  let sorted = true;
+  let prevStart = -Infinity;
+  let runningMaxEnd = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const c = cues[i];
+    if (c.start < prevStart) sorted = false;
+    prevStart = c.start;
+    if (c.end > runningMaxEnd) runningMaxEnd = c.end;
+    maxEnd[i] = runningMaxEnd;
+  }
+  activeCueIndex.isSorted = sorted;
+  return activeCueIndex;
+}
+
+function findActiveCueLinear(cues, timeSec) {
+  let fallback = null;
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (timeSec >= c.start && timeSec < c.end) return c;
+    if (timeSec >= c.start && timeSec <= c.end) fallback = c;
+  }
+  return fallback;
+}
 
 /**
  * Find the active cue at `timeSec`. Prefers half-open `[start, end)` so adjacent
  * cues sharing an exact boundary (e.g. cue3.end === cue4.start) highlight the
  * newly starting cue instead of staying stuck on the previous cue.
+ * Uses O(log N) prefix-max-end binary search on sorted cue lists (> 32 cues)
+ * and falls back seamlessly to exact linear scan for small or unsorted arrays.
  */
 export function findActiveCueAt(cues, timeSec) {
   if (!Array.isArray(cues) || !cues.length) return null;
+  const n = cues.length;
+  if (n <= ACTIVE_CUE_BINARY_THRESHOLD) {
+    return findActiveCueLinear(cues, timeSec);
+  }
+  const idxInfo = ensureActiveCueIndex(cues);
+  if (!idxInfo.isSorted) {
+    return findActiveCueLinear(cues, timeSec);
+  }
+
+  const maxEnd = idxInfo.maxEnd;
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (maxEnd[mid] < timeSec) lo = mid + 1;
+    else hi = mid;
+  }
+
   let fallback = null;
-  for (const c of cues) {
-    if (timeSec >= c.start && timeSec < c.end) return c;
-    if (timeSec >= c.start && timeSec <= c.end) fallback = c;
+  for (let i = lo; i < n; i++) {
+    const c = cues[i];
+    if (c.start > timeSec) break;
+    if (timeSec < c.end) return c;
+    if (timeSec <= c.end) fallback = c;
   }
   return fallback;
 }

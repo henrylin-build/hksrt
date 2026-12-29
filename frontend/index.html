@@ -1063,6 +1063,23 @@
     </div>
   </div>
 
+  <!-- Modal: In-App Confirmation Dialog (Tauri WKWebView + Browser) -->
+  <div id="confirmModal" class="modal modal-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="confirmModalTitle">確認操作</h3>
+        <button id="btnConfirmClose" type="button" class="btn btn-ghost btn-sm" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMessage" class="confirm-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btnConfirmCancel" type="button" class="btn btn-ghost">取消</button>
+        <button id="btnConfirmOk" type="button" class="btn btn-primary">確定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
